@@ -1,0 +1,553 @@
+#ifndef CTR_NATIVE_REGIONSEXE_H
+#define CTR_NATIVE_REGIONSEXE_H
+
+
+enum
+{
+	MATRIX_ND_BAKED_MATRIX_OFFSET = 0x8,
+};
+
+struct MatrixND
+{
+	s16 m[3][3];
+	s16 extraShort;
+	int t[3];
+};
+
+// NOTE(aalhendi): Retail stores vehicle animation source values in the same
+// 0x20-byte words later consumed as overlapping matrices.
+typedef struct CTR_MAY_ALIAS MatrixNDAuthored
+{
+	SVec3Slot bakedOffset;
+	SVec3Slot authoredRot;
+	SVec3Slot authoredScale;
+	s32 authoredPad[2];
+} MatrixNDAuthored;
+
+typedef struct CTR_MAY_ALIAS MatrixNDOverlapMatrix
+{
+	s16 m[3][3];
+	Vec3 t;
+} MatrixNDOverlapMatrix;
+
+CTR_STATIC_ASSERT(sizeof(MatrixNDOverlapMatrix) == sizeof(MATRIX));
+
+static inline MatrixNDOverlapMatrix *MatrixND_GetOverlapMatrix(struct MatrixND *matrix)
+{
+	return (MatrixNDOverlapMatrix *)((u8 *)matrix + MATRIX_ND_BAKED_MATRIX_OFFSET);
+}
+
+static inline MatrixNDAuthored *MatrixND_GetAuthored(struct MatrixND *matrix)
+{
+	return (MatrixNDAuthored *)matrix;
+}
+
+struct BakedGteMatrixTable
+{
+	CTR_P32(struct MatrixND *) physEntry;
+	s32 numEntries;
+};
+
+enum
+{
+	BAKED_GTE_MATRIX_NONE = 0,
+	BAKED_GTE_MATRIX_WHEELIE_START = 1,
+	BAKED_GTE_MATRIX_WHEELIE_HOLD = 2,
+	BAKED_GTE_MATRIX_WHEELIE_RECOVER = 3,
+	BAKED_GTE_MATRIX_CRASH_FALL = 4,
+	BAKED_GTE_MATRIX_SQUISH_RECOVER = 5,
+	BAKED_GTE_MATRIX_BLASTED = 6,
+	BAKED_GTE_MATRIX_JUMP_BASE = 7,
+	BAKED_GTE_MATRIX_JUMP_OXIDE = BAKED_GTE_MATRIX_JUMP_BASE,
+	BAKED_GTE_MATRIX_COUNT = 0x14,
+};
+
+CTR_STATIC_ASSERT(sizeof(struct MatrixND) == 0x20);
+CTR_STATIC_ASSERT(sizeof(MatrixNDAuthored) == 0x20);
+CTR_STATIC_ASSERT(offsetof(MatrixNDAuthored, bakedOffset) == 0x0);
+CTR_STATIC_ASSERT(offsetof(MatrixNDAuthored, authoredRot) == 0x8);
+CTR_STATIC_ASSERT(offsetof(MatrixNDAuthored, authoredScale) == 0x10);
+CTR_STATIC_ASSERT(MATRIX_ND_BAKED_MATRIX_OFFSET == offsetof(MatrixNDAuthored, authoredRot));
+
+typedef union DriverModelExtraSlot
+{
+	void *fileBase;
+	struct Model *model;
+} DriverModelExtraSlot;
+
+CTR_STATIC_ASSERT(sizeof(DriverModelExtraSlot) == sizeof(void *));
+CTR_STATIC_ASSERT(offsetof(DriverModelExtraSlot, fileBase) == 0x0);
+CTR_STATIC_ASSERT(offsetof(DriverModelExtraSlot, model) == 0x0);
+
+enum
+{
+	SCRUB_FLAG_APPLY_IMPACT = 0x1,
+	SCRUB_FLAG_SLAM_ON_HARD_IMPACT = 0x2,
+	SCRUB_FLAG_SKIP_WALL_RUB_TIMER = 0x4,
+	SCRUB_FLAG_KEEP_RESERVES = 0x8,
+};
+typedef u32 ScrubFlags;
+
+enum
+{
+	TERRAIN_FLAG_RAISE_GROUND_OFFSET = 0x1,
+	TERRAIN_FLAG_ACCEL_WHILE_REVERSE_SLIDING = 0x4,
+	TERRAIN_FLAG_FORCE_SKIDMARKS = 0x8,
+	TERRAIN_FLAG_SKIP_TURN_ASSIST = 0x10,
+	TERRAIN_FLAG_ONESHOT_GROUND_SOUND = 0x20,
+	TERRAIN_FLAG_LANDING_SPARKS = 0x40,
+	TERRAIN_FLAG_MUD_PHYSICS = 0x80,
+	TERRAIN_FLAG_SIDESLIP_FRICTION = 0x100,
+};
+typedef u32 TerrainFlags;
+
+enum
+{
+	TERRAIN_BOT_FLAG_DECEL_TO_TARGET_SPEED = 0x80,
+};
+typedef u16 TerrainBotFlags;
+
+union TerrainBotData
+{
+	u16 raw[4];
+	struct
+	{
+		u16 unk_0x34_0;
+		TerrainBotFlags speedFlags;
+		s16 targetSpeedScale;
+		s16 accelerationScale;
+	} fields;
+};
+
+struct Scrub
+{
+	// see FUN_80020c58
+
+	// 0x0
+	CTR_P32(char *) name;
+
+	// 0x4
+	ScrubFlags flags;
+
+	// 0x8
+	int speedLimit;
+
+	// 0xC
+	// given to trig table
+	int impactAngle;
+
+	// last valid index is 6, so 7 elements
+};
+
+struct Terrain
+{
+	// 0
+	CTR_P32(char *) name;
+
+	// 4
+	TerrainFlags flags;
+
+	// 0x8
+	// 0x100 is neutral
+	int speedMultiplier;
+
+	// 0xC
+	// if 0, driver will slow down until completely stuck
+	int slowUntilSpeed;
+
+	// 0x10
+	// 0% ice, 100% road
+	int counterSteerRatio;
+
+	// 0x14
+	// Scales body lean from turn force; 0x100 is neutral.
+	int turnLeanScale;
+
+	// 0x18
+	CTR_P32(struct ParticleEmitter *) em_OddFrame;
+
+	// 0x1C
+	CTR_P32(struct ParticleEmitter *) em_EvenFrame;
+
+	// 0x20
+	// Scales local-X/Z ground friction; 0x100 is neutral.
+	int groundFrictionScale;
+
+	// 0x24
+	// Scales turn-angle integration; 0x100 is neutral.
+	int turnAngleScale;
+
+	// 0x28
+	// Scales rotationSpinRate response; 0x100 is neutral.
+	int turnResponseScale;
+
+	// 0x2c - 0x2f - vibration?
+	char vibrationData[4];
+
+	// 0x30
+	s16 skidSound;
+
+	// 0x32 sound?
+	s16 sound;
+
+	// 0x34
+	union TerrainBotData bot;
+
+	// 0x3C
+	// BOTS-only speed decay scale; 0x100 is neutral.
+	s16 botFrictionScale;
+
+	// 0x3E
+	s16 padding_0x3e;
+};
+
+struct MetaDataLEV
+{
+	// 0x0
+	s16 hubID;
+	s16 padding;
+	// 0 - gemstone
+	// 1 - n sanity
+	// 2 - lost ruin
+	// 3 - glacier
+	// 4 - citadel
+	// 0xffff - does not belong
+
+	// 0x4
+	// debug name of level
+	// "hub1", "hub2", etc
+	CTR_P32(char *) name_Debug;
+
+	// 0x8
+	// lng index of level,
+	// "Gem Stone Valley", "N Sanity Beach", etc,
+	// that is, if it exists for this LEV
+	s16 name_LNG;
+	s16 padding_0xa;
+
+	// 0xC
+	// this is the amount of time you need
+	// to beat, to open N Tropy's Ghost
+	int timeTrial;
+
+	// 0x10
+	// in adventure arena
+	s16 numTrophiesToOpen;
+
+	// 0x12
+	// 0 - red
+	// 1 - green
+	// 2 - blue
+	// 3 - yellow
+	// 4 - purple
+	s16 ctrTokenGroupID;
+
+	// 0x14
+	// 0x0A - Roo on Roo's Tubes,
+	// 0xFF - Nobody (most tracks)
+	s16 characterID_Boss;
+
+	// 0x16
+	// N Tropy calls it "Speed Champion"
+	s16 characterID_Champion;
+};
+
+struct MetaDataMODEL
+{
+	// debug
+	CTR_P32(char *) name;
+
+	// Level Instance Birth
+	// callback after converting
+	// Lev InstDef to Lev Instance
+	CTR_P32_FN(void, LInB, struct Instance *inst);
+
+	// Level Instance Collision
+	// callback after detecting
+	// Lev BSP hitbox collision
+	CTR_P32_FN(int, LInC, struct Instance *i, struct Thread *t, struct ScratchpadStruct *sps);
+};
+
+enum BossWeaponMetaThrowFlag
+{
+	BOSS_WEAPON_THROW = 2,
+	BOSS_WEAPON_NORMAL = 3,
+};
+
+enum BossWeaponMetaType
+{
+	BOSS_WEAPON_NONE = 0xf,
+	BOSS_WEAPON_ENCODED_TNT = 0x64,
+	BOSS_WEAPON_ENCODED_BOMB = 0x65,
+	BOSS_WEAPON_ENCODED_POTION = 0x66,
+};
+
+enum BossWeaponMetaJuiceFlag
+{
+	BOSS_WEAPON_JUICED = 0x1,
+	BOSS_WEAPON_RANDOM_JUICE = 0x2,
+};
+
+struct MetaDataBOSS
+{
+	// 0x0
+	// where this section starts
+	u8 trackCheckpoint;
+
+	// 2=throw, 3=normal
+	u8 throwFlag;
+
+	// May be a direct pickup ID, or 0x64=tnt, 0x65=bomb, 0x66=potion, 0xf=none
+	u8 weaponType;
+	u8 pathChangeDisabled;
+
+	// 0x4
+	u16 weaponCooldown;
+
+	// 0x6
+	// (0=no juice) (1=juice) (2=random)
+	u16 juiceFlag;
+};
+
+// starts at 0x80086d84
+struct MetaDataCHAR
+{
+	// 0
+	// "crash", "pen"
+	// only used for time trial ghost save data in final game
+	CTR_P32(char *) name_Debug;
+
+	// 4
+	// "Crash Bandicoot", "Penta Penguin"
+	// for character selection
+	s16 name_LNG_long;
+
+	// 6
+	// "Crash", "Penguin"
+	// for default high scores
+	s16 name_LNG_short;
+
+	// 8
+	// index in ptrIcons
+	s16 iconID;
+
+	// 0xA
+	s16 padding_0xa;
+
+	// 0xC
+	// Can be 0, 1, 2, or 3; changes engine sound
+	int engineID;
+};
+
+struct Difficulty
+{
+	s16 params1[14];
+	s16 params2[14];
+};
+// Last PsyQ function?
+// 80080990 FlushCache
+
+struct AdventureCup
+{
+	s16 lngIndex_CupName;
+	// color of gem and token in portals
+	s16 color[3];
+};
+
+struct RaceWheelConfigOption
+{
+	s16 lngIndex;
+	s16 previewAngle;
+	s16 inputValue;
+};
+
+#define NUM_MDM 0xe2
+
+struct KartSpawnOrderTable
+{
+	int VS_2P_1;
+	int VS_2P_2;
+	int VS_3P_4P_1;
+	int VS_3P_4P_2;
+	int time_trial_1;
+	int time_trial_2;
+	int crystal_challenge_1;
+	int crystal_challenge_2;
+	int boss_challenge_1;
+	int boss_challenge_2;
+	int purple_cup_1;
+	int purple_cup_2;
+	int arcade_1;
+	int arcade_2;
+};
+
+struct BotsData
+{
+	struct Difficulty ArcadeDifficulty[18];
+	struct Difficulty BossDifficulty[6];
+	s16 advDifficulty[0xC];
+	struct KartSpawnOrderTable kartSpawnOrder;
+	s16 botsThrottle[0xC];
+};
+
+CTR_STATIC_ASSERT(sizeof(struct BotsData) == 0x5a8);
+
+struct HowlVoiceSet
+{
+	CTR_P32(void *) ptr;
+	int num;
+};
+
+struct HowlVoiceData
+{
+	s16 index[0x16];
+	struct HowlVoiceSet voiceSet[0xb];
+};
+
+CTR_STATIC_ASSERT(sizeof(struct HowlVoiceSet) == 0x8);
+CTR_STATIC_ASSERT(sizeof(struct HowlVoiceData) == 0x84);
+
+struct ArcadeCup
+{
+	s16 lngIndex_CupName;
+	struct
+	{
+		s16 trackID;
+		s16 iconID;
+	} CupTrack[4];
+};
+
+struct OptionsHighlightBar
+{
+	u16 posY;
+	u16 sizeY;
+};
+
+struct TimeTrialFlagBits
+{
+	int nTropyOpen;
+	int nOxideOpen;
+};
+
+CTR_STATIC_ASSERT(sizeof(struct ArcadeCup) == 0x12);
+CTR_STATIC_ASSERT(sizeof(struct OptionsHighlightBar) == 0x4);
+CTR_STATIC_ASSERT(sizeof(struct TimeTrialFlagBits) == 0x8);
+
+struct RefreshCardGhostPatterns
+{
+	char question[0x14];
+	char star[0x10];
+};
+
+struct MetaDataLoadSaveEntry
+{
+	s16 modelID;
+	s16 scale;
+	SVec3 vec3_specular_inverted;
+	char r;
+	char g;
+	char b;
+	char a;
+};
+
+CTR_STATIC_ASSERT(sizeof(struct RefreshCardGhostPatterns) == 0x24);
+CTR_STATIC_ASSERT(sizeof(struct MetaDataLoadSaveEntry) == 0xe);
+
+CTR_STATIC_ASSERT(sizeof(struct BakedGteMatrixTable) == 8);
+
+// NOTE(aalhendi): Grouping the resident block keeps its far-page base and
+// field offsets shared by native and PSX instead of duplicating raw addresses.
+struct MemcardState
+{
+	// NOTE(aalhendi): Bit 0 copies frame 2 into frame 1.
+	s32 memcardUnk1;
+	// NOTE(aalhendi): MC_RESULT and MC_ACTION state.
+	s16 desired_memcardResult;
+	s16 frame1_memcardAction;
+	s16 frame1_memcardSlot;
+	s16 frame2_memcardAction;
+	s16 frame2_memcardSlot;
+	s16 frame3_memcardAction;
+	s16 frame3_memcardSlot;
+	s16 frame4_memcardAction;
+	s16 frame4_memcardSlot;
+	s16 padding8009aa46;
+	CTR_P32(char *) ghostProfile_fileName;
+	CTR_P32(char *) ghostProfile_fileIconHeader;
+	// NOTE(aalhendi): Destination for ghost load; source for ghost save.
+	CTR_P32(struct GhostHeader *) ghostProfile_ptrGhostHeader;
+	s16 ghostProfile_size3E00;
+	// NOTE(aalhendi): Set for one frame, then reset to -1.
+	s16 ghostProfile_rowSelect;
+	s16 ghostProfile_indexSave;
+	s16 ghostProfile_indexLoad;
+	s16 numGhostProfilesSaved;
+	s16 padding_8009aa5e;
+	struct GhostProfile ghostProfile_memcard[7];
+	struct GhostProfile ghostProfile_current;
+};
+
+CTR_STATIC_ASSERT(sizeof(struct MemcardState) == 0x1d0);
+CTR_STATIC_ASSERT(offsetof(struct MemcardState, numGhostProfilesSaved) == 0x2c);
+CTR_STATIC_ASSERT(offsetof(struct MemcardState, ghostProfile_memcard) == 0x30);
+
+// .text
+// ram:800123e0-ram:8008099f
+// assembly code
+
+// BSS is not a part of the EXE file,
+// it is allocated into RAM at startup
+// 0x8008d668 - 0x8009f6fc
+extern struct BSS bss;
+
+CTR_STATIC_ASSERT(sizeof(struct MetaDataCHAR) == 0x10);
+CTR_STATIC_ASSERT(offsetof(struct MetaDataCHAR, iconID) == 0x8);
+CTR_STATIC_ASSERT(sizeof(((struct MetaDataCHAR *)0)->iconID) == 0x2);
+CTR_STATIC_ASSERT(offsetof(struct MetaDataCHAR, engineID) == 0xc);
+
+// OVR1
+// 8009f6fc - 800a0cb8
+
+// OVR2
+// 800a0cb8 - 800ab9f0
+
+// OVR3
+// 800ab9f0 - 800ba9f0
+
+// MEMPACK
+// 800ba9f0 - 801ff800
+
+// SP
+// 801ff800 - 80200000
+
+CTR_STATIC_ASSERT(sizeof(struct Terrain) == 0x40);
+CTR_STATIC_ASSERT(offsetof(struct Terrain, speedMultiplier) == 0x8);
+CTR_STATIC_ASSERT(offsetof(struct Terrain, slowUntilSpeed) == 0xc);
+CTR_STATIC_ASSERT(offsetof(struct Terrain, counterSteerRatio) == 0x10);
+CTR_STATIC_ASSERT(offsetof(struct Terrain, turnLeanScale) == 0x14);
+CTR_STATIC_ASSERT(offsetof(struct Terrain, groundFrictionScale) == 0x20);
+CTR_STATIC_ASSERT(offsetof(struct Terrain, turnAngleScale) == 0x24);
+CTR_STATIC_ASSERT(offsetof(struct Terrain, turnResponseScale) == 0x28);
+CTR_STATIC_ASSERT(offsetof(struct Terrain, skidSound) == 0x30);
+CTR_STATIC_ASSERT(offsetof(struct Terrain, bot.fields.speedFlags) == 0x36);
+CTR_STATIC_ASSERT(offsetof(struct Terrain, bot.fields.targetSpeedScale) == 0x38);
+CTR_STATIC_ASSERT(offsetof(struct Terrain, bot.fields.accelerationScale) == 0x3a);
+CTR_STATIC_ASSERT(offsetof(struct Terrain, botFrictionScale) == 0x3c);
+CTR_STATIC_ASSERT(offsetof(struct Terrain, padding_0x3e) == 0x3e);
+CTR_STATIC_ASSERT(sizeof(((struct Terrain *)0)->bot.fields.speedFlags) == 0x2);
+CTR_STATIC_ASSERT(sizeof(((struct Terrain *)0)->bot.fields.targetSpeedScale) == 0x2);
+CTR_STATIC_ASSERT(sizeof(((struct Terrain *)0)->bot.fields.accelerationScale) == 0x2);
+CTR_STATIC_ASSERT(sizeof(((struct Terrain *)0)->botFrictionScale) == 0x2);
+CTR_STATIC_ASSERT(sizeof(struct Scrub) == 0x10);
+CTR_STATIC_ASSERT(sizeof(ScrubFlags) == 0x4);
+CTR_STATIC_ASSERT(sizeof(TerrainFlags) == 0x4);
+CTR_STATIC_ASSERT(sizeof(TerrainBotFlags) == 0x2);
+CTR_STATIC_ASSERT(offsetof(struct Scrub, flags) == 0x4);
+CTR_STATIC_ASSERT(offsetof(struct Scrub, speedLimit) == 0x8);
+CTR_STATIC_ASSERT(offsetof(struct Scrub, impactAngle) == 0xC);
+CTR_STATIC_ASSERT(sizeof(struct MetaDataLEV) == 0x18);
+CTR_STATIC_ASSERT(sizeof(struct MetaDataMODEL) == 0xC);
+
+
+
+#endif

@@ -1,0 +1,15 @@
+# Nunca datos del juego
+*.bin
+*.cue
+*.iso
+*.img
+*.xa
+*.str
+BIGFILE*
+assets/
+memcards/
+# Compilaciones y registros
+*.elf
+*.sym
+build*/
+*.log

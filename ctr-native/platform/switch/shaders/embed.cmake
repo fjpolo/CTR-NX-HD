@@ -1,0 +1,10 @@
+# Escribe los módulos de shader de deko3d (salida de uam) en una cabecera C++ (OUT). ITEMS: nombre=archivo;...
+file(WRITE "${OUT}" "// Generado por platform/switch/shaders/embed.cmake a partir de uam. No editar.\n#pragma once\n#include <stdint.h>\n")
+foreach(item ${ITEMS})
+    string(REPLACE "=" ";" pair "${item}")
+    list(GET pair 0 name)
+    list(GET pair 1 file)
+    file(READ "${file}" hex HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," bytes "${hex}")
+    file(APPEND "${OUT}" "alignas(64) static const uint8_t ${name}[] = {${bytes}};\n")
+endforeach()

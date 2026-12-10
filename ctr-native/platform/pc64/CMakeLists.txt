@@ -1,0 +1,65 @@
+# CTR-NX: banco de pruebas de PC del modo LP64 (Linux x86_64). Ver pc64_main.cpp.
+cmake_minimum_required(VERSION 3.20)
+project(CTR-PC64 C CXX)
+
+set(CTR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+
+# SDL3 (igual que el CMakeLists principal de ctr-native)
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+set(SDL_GPU OFF CACHE BOOL "" FORCE)
+set(SDL_RENDER OFF CACHE BOOL "" FORCE)
+set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
+set(SDL_DIALOG OFF CACHE BOOL "" FORCE)
+set(SDL_TRAY OFF CACHE BOOL "" FORCE)
+set(SDL_POWER OFF CACHE BOOL "" FORCE)
+set(SDL_VULKAN OFF CACHE BOOL "" FORCE)
+set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+set(SDL_OFFSCREEN OFF CACHE BOOL "" FORCE)
+set(SDL_SNDIO OFF CACHE BOOL "" FORCE)
+set(SDL_SNDIO_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_X11_XSCRNSAVER OFF CACHE BOOL "" FORCE)
+set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)
+set(SDL_WAYLAND OFF CACHE BOOL "" FORCE)
+set(SDL_PIPEWIRE OFF CACHE BOOL "" FORCE)
+set(SDL_PULSEAUDIO OFF CACHE BOOL "" FORCE)
+set(SDL_JACK OFF CACHE BOOL "" FORCE)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+add_subdirectory("${CTR_ROOT}/externals/SDL" "${CMAKE_BINARY_DIR}/SDL")
+
+# CTR_REF32=ON: referencia de 32 bits (main.c como C, sin Ptr32: la semántica original de ctr-native) con los mismos
+# ganchos (fases, vigilante, teclado automático), para comparar con el modo LP64. Configurar con -m32 en los FLAGS.
+option(CTR_REF32 "Referencia de 32 bits" OFF)
+add_executable(ctr_pc64 "${CTR_ROOT}/main.c" pc64_main.cpp)
+target_include_directories(ctr_pc64 PRIVATE "${CTR_ROOT}/include" "${CTR_ROOT}")
+if(CTR_REF32)
+  set_source_files_properties("${CTR_ROOT}/main.c" PROPERTIES COMPILE_OPTIONS "-std=gnu17;-w;-msse2")
+  target_compile_definitions(ctr_pc64 PRIVATE CTR_NATIVE CTR_INTERNAL CTR_PC64
+      CTR_NATIVE_VERSION="ref32-pc" CTR_NATIVE_BUILD_ID="ctr-ref32")
+  target_compile_options(ctr_pc64 PRIVATE -O1 -g -fno-omit-frame-pointer)
+else()
+  set_source_files_properties("${CTR_ROOT}/main.c" PROPERTIES LANGUAGE CXX COMPILE_OPTIONS
+      "-x;c++;-fpermissive;-fno-strict-aliasing;-fwrapv;-w")
+  target_compile_definitions(ctr_pc64 PRIVATE
+      CTR_NATIVE CTR_INTERNAL CTR_NATIVE_LP64 CTR_PC64 CTR_60FPS
+      CTR_NATIVE_VERSION="lp64-pc" CTR_NATIVE_BUILD_ID="ctr-pc64")
+  target_compile_options(ctr_pc64 PRIVATE -std=gnu++20 -O1 -g -fno-omit-frame-pointer -msse2)
+endif()
+if(CTR_REF32)
+  target_link_options(ctr_pc64 PRIVATE -no-pie -rdynamic)
+else()
+  # PIE: la imagen se carga por encima de 4 GiB (0x55...), como puede pasar en la Switch. Así fallan tanto los valores
+  # Ptr32 codificados usados como dirección (caen en memoria sin mapear) como los punteros truncados a 32 bits.
+  target_link_options(ctr_pc64 PRIVATE -pie -rdynamic)
+endif()
+if(CTR_REF32)
+  set_target_properties(ctr_pc64 PROPERTIES POSITION_INDEPENDENT_CODE OFF)
+else()
+  set_target_properties(ctr_pc64 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+target_link_libraries(ctr_pc64 PRIVATE SDL3::SDL3-static m pthread)

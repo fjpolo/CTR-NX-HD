@@ -1,0 +1,1654 @@
+// CTR-NX: renderizador deko3d. Sustituye a platform/native_renderer.c (OpenGL) con la misma interfaz
+// NativeRenderer_* (include/platform/native_renderer.h). Se incluye en la unidad única de main.c (C++), después
+// de native_gpu.c, así que ve activeDrawEnv/activeDispEnv como el original.
+//
+// Mismo modelo que el original:
+//  - VRAM del PS1: espejo en la CPU (u16 1024x512) + una imagen RG8 1024x512 en la GPU. Lo que escribe la CPU sube
+//    por rectángulos sucios; lo que dibuja la GPU se marca por teselas de 8x8 y solo se baja si el juego lo lee.
+//  - Objetivo principal (tamaño de la pantalla del PS1) y objetivo fuera de pantalla, RGBA8 + estarcido. El bit 15
+//    (STP/máscara) va en alfa. StoreFrameBuffer los empaqueta en la VRAM en la GPU.
+//  - Las coordenadas son las del original con OpenGL: origen de la ventana arriba a la izquierda en deko3d equivale a
+//    la fila 0 de memoria, igual que un FBO de OpenGL; los objetivos quedan "boca abajo" igual que allí.
+// Diferencias propias de la Switch:
+//  - Resolución interna xS (CTR_NX_SCALE en env.txt, 1-4, por defecto 2): los objetivos se dibujan a S veces el tamaño
+//    del PS1 y la pantalla se compone desde el objetivo de alta resolución si es lo que se acaba de guardar.
+//  - MoveImage sobre zonas dibujadas por la GPU se copia en la GPU (sin bajar la VRAM ni esperar).
+//  - Órdenes en anillo de 2 ranuras con valla: la CPU prepara la imagen N+1 mientras la GPU dibuja la N.
+
+#define NATIVE_RENDERER_LOG(fmt, ...)   Platform_Log("[CTR Renderer] " fmt, __VA_ARGS__)
+#define NATIVE_RENDERER_ERROR(fmt, ...) Platform_LogError("[CTR Renderer] [%s] - " fmt, __func__, __VA_ARGS__)
+
+#include "nx_dk_shaders.h"
+#include "platform/switch/nx_display.h"
+#include "platform/switch/nx_menu.h"
+
+#define NATIVE_VRAM_DIRTY_RECT_CAP 128
+#define NATIVE_VRAM_TILE_SIZE      8
+#define NATIVE_VRAM_TILE_COLS      (VRAM_WIDTH / NATIVE_VRAM_TILE_SIZE)
+#define NATIVE_VRAM_TILE_ROWS      (VRAM_HEIGHT / NATIVE_VRAM_TILE_SIZE)
+#define NATIVE_VRAM_TILE_COUNT     (NATIVE_VRAM_TILE_COLS * NATIVE_VRAM_TILE_ROWS)
+#define NATIVE_VRAM_TILE_WORDS     (NATIVE_VRAM_TILE_COUNT / 32)
+
+#define NX_TEX_VRAM  1u
+#define NX_TEX_WHITE 2u
+
+struct NativeVramState
+{
+	u16 cpuPixels[VRAM_WIDTH * VRAM_HEIGHT];
+	RECT16 cpuDirtyRects[NATIVE_VRAM_DIRTY_RECT_CAP];
+	u32 gpuNewerTiles[NATIVE_VRAM_TILE_WORDS];
+	s32 cpuDirtyRectCount;
+};
+
+global_variable struct NativeVramState s_vram;
+
+int g_windowWidth = 1280;
+int g_windowHeight = 720;
+int g_dbg_wireframeMode = 0;
+int g_dbg_texturelessMode = 0;
+int g_cfg_bilinearFiltering = 0;
+
+namespace nxr
+{
+
+constexpr int kScreenW = 1280, kScreenH = 720;
+constexpr int kSlots = 2;
+constexpr u32 kCmdBytes = 2u << 20;
+constexpr u32 kCmdExtraBytes = 1u << 20;
+constexpr u32 kVtxBytes = 6u << 20;
+constexpr u32 kUploadBytes = 3u << 20;
+constexpr u32 kReadbackBytes = VRAM_WIDTH * VRAM_HEIGHT * 2;
+
+// Descriptores de imagen
+enum : u32
+{
+	kImgVram = 0,
+	kImgMain = 1,
+	kImgOff = 2,
+	kImgWhite = 3,
+	kImgCount = 4
+};
+// Descriptores de muestreador
+enum : u32
+{
+	kSmpNearest = 0,
+	kSmpLinear = 1,
+	kSmpCount = 2
+};
+
+enum class Tgt
+{
+	None,
+	Main,
+	Off,
+	Vram,
+	Screen
+};
+
+enum class Prog
+{
+	None,
+	Psx4,
+	Psx8,
+	Psx16,
+	Psx32,
+	Blit
+};
+
+struct PsxParams
+{
+	float projection[16];
+	float texelSize[4];
+	s32 flags[4]; // bilineal, pasada STP, máscara, salida STP
+};
+static_assert(sizeof(PsxParams) == 96, "UBO PSX");
+
+struct BlitParams
+{
+	float rect[4];
+	float uvRect[4];
+	s32 mode[4];
+};
+static_assert(sizeof(BlitParams) == 48, "UBO blit");
+
+struct Slot
+{
+	dk::Fence fence;
+	bool pending;
+	dk::MemBlock cmdMem;
+	dk::MemBlock extra[8];
+	u32 extraSize[8];
+	int extraUsed;
+	dk::MemBlock vtxMem;
+	u32 vtxUsed;
+	dk::MemBlock upMem;
+	u32 upUsed;
+};
+
+struct Target
+{
+	dk::MemBlock colorMem, depthMem;
+	dk::Image color, depth;
+	int maxW, maxH; // tamaño de las imágenes (ya multiplicado por S)
+	int w, h;       // tamaño lógico (píxeles del PS1)
+};
+
+struct State
+{
+	bool ready;
+	int scale;
+	bool presentLinear;
+	dk::Device device;
+	dk::Queue queue;
+	dk::MemBlock fbMem;
+	dk::Image fbs[3];
+	dk::Swapchain swapchain;
+	int acquired; // imagen del swapchain adquirida (-1: ninguna)
+	dk::CmdBuf cmd;
+	Slot slots[kSlots];
+	int slot;
+	dk::MemBlock codeMem;
+	dk::Shader psxV, psxF[4], quadV, blitF;
+	dk::MemBlock descMem;
+	dk::MemBlock uboMem;
+	dk::MemBlock vramMem, vramTmpMem, whiteMem;
+	dk::Image vram, vramTmp, white;
+	Target main, off;
+	dk::MemBlock readMem;
+	dk::MemBlock dumpMem; // modo de prueba: imagen presentada (1280x720 RGBA8)
+	// Última presentación (para repetirla mientras el menú del port tiene el juego en pausa).
+	bool lastPresentValid, lastPresentFromMain;
+	BlitParams lastPresent;
+	// estado deseado (como el de OpenGL) y aplicado
+	Tgt tgt, boundTgt;
+	Prog prog, boundProg;
+	u32 texture;
+	BlendMode blend;
+	bool blendApplied;
+	BlendMode boundBlend;
+	int stencilPrim, boundStencil; // -1 = sin estarcido (copias)
+	bool scissorOn;
+	DkScissor scissor; // en píxeles del PS1 sobre el objetivo
+	DkViewport viewport;
+	PsxParams psx;
+	bool psxDirty;
+	DkGpuAddr vtxAddr;
+	u32 vtxSize;
+	bool vtxBound;
+	// presentación
+	SDL_Rect presentViewport;
+	int presentAspectW, presentAspectH;
+	bool storeMainValid;
+	RECT16 storeMainRect;
+	// estadísticas
+	u32 frameDraws, frameUploads, frameReadbacks, frameGpuMoves, frameSyncs;
+	u64 secondStart;
+	u32 frames;
+	u32 swapCount; // imágenes del juego (presentadas o no): en 30 FPS se presentan solo las pares
+};
+
+State nxg;
+
+u32 alignUp(u32 v, u32 a) { return (v + a - 1) & ~(a - 1); }
+
+void addMoreCmdMemory(void *user, DkCmdBuf cmdbuf, size_t minReqSize);
+
+dk::MemBlock makeBlock(u32 size, u32 flags)
+{
+	return dk::MemBlockMaker{nxg.device, alignUp(size, DK_MEMBLOCK_ALIGNMENT)}.setFlags(flags).create();
+}
+
+void makeImage(dk::Image &img, dk::MemBlock &mem, int w, int h, DkImageFormat fmt, u32 flags)
+{
+	dk::ImageLayout layout;
+	dk::ImageLayoutMaker{nxg.device}.setFlags(flags).setFormat(fmt).setDimensions(u32(w), u32(h)).initialize(layout);
+	mem = makeBlock(alignUp(u32(layout.getSize()), u32(layout.getAlignment())), DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+	img.initialize(layout, mem, 0);
+}
+
+void loadShader(dk::Shader &shader, const u8 *code, size_t size, u32 &offset)
+{
+	std::memcpy((u8 *)nxg.codeMem.getCpuAddr() + offset, code, size);
+	dk::ShaderMaker{nxg.codeMem, offset}.initialize(shader);
+	offset = alignUp(offset + u32(size), DK_SHADER_CODE_ALIGNMENT);
+}
+
+Slot &curSlot() { return nxg.slots[nxg.slot]; }
+
+void resetCmdMemory()
+{
+	Slot &s = curSlot();
+	nxg.cmd.clear();
+	nxg.cmd.addMemory(s.cmdMem, 0, kCmdBytes);
+	s.extraUsed = 0;
+	// Tras clear() hay que volver a dar los conjuntos de descriptores y el estado fijo.
+	nxg.cmd.bindImageDescriptorSet(nxg.descMem.getGpuAddr(), kImgCount);
+	nxg.cmd.bindSamplerDescriptorSet(nxg.descMem.getGpuAddr() + kImgCount * sizeof(DkImageDescriptor), kSmpCount);
+	nxg.cmd.setBlendConst(0.25f, 0.25f, 0.25f, 0.5f);
+	nxg.cmd.bindRasterizerState(dk::RasterizerState{}.setCullMode(DkFace_None));
+	nxg.cmd.bindColorWriteState(dk::ColorWriteState{});
+	nxg.boundTgt = Tgt::None;
+	nxg.boundProg = Prog::None;
+	nxg.boundStencil = -2;
+	nxg.blendApplied = false;
+	nxg.psxDirty = true;
+	nxg.vtxBound = false;
+}
+
+void addMoreCmdMemory(void *, DkCmdBuf cmdbuf, size_t minReqSize)
+{
+	Slot &s = curSlot();
+	const u32 size = alignUp(u32(minReqSize) > kCmdExtraBytes ? u32(minReqSize) : kCmdExtraBytes, DK_MEMBLOCK_ALIGNMENT);
+	if (s.extraUsed >= 8)
+	{
+		Platform_LogError("[nx:dk] sin memoria de órdenes (%u KB pedidos)\n", unsigned(minReqSize / 1024));
+		return;
+	}
+	const int i = s.extraUsed++;
+	if (s.extraSize[i] < size)
+	{
+		if (s.extraSize[i])
+			s.extra[i].destroy();
+		s.extra[i] = makeBlock(size, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+		s.extraSize[i] = size;
+		Platform_Log("[nx:dk] memoria de órdenes extra %d: %u KB\n", i, unsigned(size / 1024));
+	}
+	dkCmdBufAddMemory(cmdbuf, s.extra[i], 0, s.extraSize[i]);
+}
+
+// Manda lo grabado y espera a que la GPU acabe (lecturas de VRAM, anillo lleno).
+void syncGpu()
+{
+	nxg.queue.submitCommands(nxg.cmd.finishList());
+	nxg.queue.waitIdle();
+	++nxg.frameSyncs;
+}
+
+DkGpuAddr allocUpload(u32 size, void **cpu)
+{
+	Slot &s = curSlot();
+	size = alignUp(size, 64);
+	if (s.upUsed + size > kUploadBytes)
+	{
+		syncGpu();
+		s.upUsed = 0;
+	}
+	*cpu = (u8 *)s.upMem.getCpuAddr() + s.upUsed;
+	const DkGpuAddr addr = s.upMem.getGpuAddr() + s.upUsed;
+	s.upUsed += size;
+	return addr;
+}
+
+dk::Image &targetImage(Tgt t)
+{
+	switch (t)
+	{
+	case Tgt::Main: return nxg.main.color;
+	case Tgt::Off: return nxg.off.color;
+	case Tgt::Vram: return nxg.vram;
+	default: return nxg.fbs[nxg.acquired < 0 ? 0 : nxg.acquired];
+	}
+}
+
+void bindTarget(Tgt t)
+{
+	if (nxg.boundTgt == t)
+		return;
+	dk::ImageView color{targetImage(t)};
+	if (t == Tgt::Main)
+	{
+		dk::ImageView depth{nxg.main.depth};
+		nxg.cmd.bindRenderTargets(&color, &depth);
+	}
+	else if (t == Tgt::Off)
+	{
+		dk::ImageView depth{nxg.off.depth};
+		nxg.cmd.bindRenderTargets(&color, &depth);
+	}
+	else
+	{
+		nxg.cmd.bindRenderTargets(&color);
+	}
+	nxg.boundTgt = t;
+}
+
+Target *targetOf(Tgt t)
+{
+	return t == Tgt::Main ? &nxg.main : (t == Tgt::Off ? &nxg.off : nullptr);
+}
+
+void bindProgram(Prog p)
+{
+	if (nxg.boundProg == p)
+		return;
+	if (p == Prog::Blit)
+	{
+		const DkShader *shaders[] = {&nxg.quadV, &nxg.blitF};
+		nxg.cmd.bindShaders(DkStageFlag_GraphicsMask, {shaders[0], shaders[1]});
+		nxg.cmd.bindUniformBuffer(DkStage_Fragment, 0, nxg.uboMem.getGpuAddr() + 0x100, 0x100);
+		dkCmdBufBindVtxAttribState(nxg.cmd, nullptr, 0);
+		dkCmdBufBindVtxBufferState(nxg.cmd, nullptr, 0);
+	}
+	else
+	{
+		const DkShader *frag = &nxg.psxF[int(p) - int(Prog::Psx4)];
+		nxg.cmd.bindShaders(DkStageFlag_GraphicsMask, {&nxg.psxV, frag});
+		if (nxg.boundProg == Prog::None || nxg.boundProg == Prog::Blit)
+		{
+			nxg.cmd.bindUniformBuffer(DkStage_Vertex, 0, nxg.uboMem.getGpuAddr(), 0x100);
+			nxg.cmd.bindUniformBuffer(DkStage_Fragment, 0, nxg.uboMem.getGpuAddr(), 0x100);
+			static const DkVtxAttribState attribs[] = {
+			    DkVtxAttribState{0, 0, offsetof(GrVertex, x), DkVtxAttribSize_4x16, DkVtxAttribType_Sscaled, 0},
+			    DkVtxAttribState{0, 0, offsetof(GrVertex, u), DkVtxAttribSize_4x8, DkVtxAttribType_Uscaled, 0},
+			    DkVtxAttribState{0, 0, offsetof(GrVertex, r), DkVtxAttribSize_4x8, DkVtxAttribType_Unorm, 0},
+			    DkVtxAttribState{0, 0, offsetof(GrVertex, tcx), DkVtxAttribSize_4x8, DkVtxAttribType_Sscaled, 0},
+			};
+			static const DkVtxBufferState buffers[] = {DkVtxBufferState{sizeof(GrVertex), 0}};
+			dkCmdBufBindVtxAttribState(nxg.cmd, attribs, 4);
+			dkCmdBufBindVtxBufferState(nxg.cmd, buffers, 1);
+			nxg.vtxBound = false;
+		}
+	}
+	nxg.boundProg = p;
+}
+
+void applyBlend(BlendMode m)
+{
+	if (nxg.blendApplied && nxg.boundBlend == m)
+		return;
+	dk::ColorState cs;
+	cs.setBlendEnable(0, m != BM_NONE);
+	nxg.cmd.bindColorState(cs);
+	if (m != BM_NONE)
+	{
+		dk::BlendState bs;
+		bs.setAlphaBlendOp(DkBlendOp_Add).setSrcAlphaBlendFactor(DkBlendFactor_One).setDstAlphaBlendFactor(DkBlendFactor_Zero);
+		switch (m)
+		{
+		case BM_AVERAGE:
+			// El peso RGB es constante para que alfa pueda llevar el bit de máscara del PS1.
+			bs.setColorBlendOp(DkBlendOp_Add).setSrcColorBlendFactor(DkBlendFactor_ConstAlpha).setDstColorBlendFactor(DkBlendFactor_InvConstAlpha);
+			break;
+		case BM_ADD:
+			bs.setColorBlendOp(DkBlendOp_Add).setSrcColorBlendFactor(DkBlendFactor_One).setDstColorBlendFactor(DkBlendFactor_One);
+			break;
+		case BM_SUBTRACT:
+			bs.setColorBlendOp(DkBlendOp_RevSub).setSrcColorBlendFactor(DkBlendFactor_One).setDstColorBlendFactor(DkBlendFactor_One);
+			break;
+		default: // BM_ADD_QUATER_SOURCE
+			bs.setColorBlendOp(DkBlendOp_Add).setSrcColorBlendFactor(DkBlendFactor_ConstColor).setDstColorBlendFactor(DkBlendFactor_One);
+			break;
+		}
+		nxg.cmd.bindBlendStates(0, bs);
+	}
+	nxg.boundBlend = m;
+	nxg.blendApplied = true;
+}
+
+// mode: 1 = primitivas que marcan (siempre pasa, escribe 1), 0 = normal (no pisa lo marcado), -1 = sin estarcido
+void applyStencil(int mode)
+{
+	if (nxg.boundStencil == mode)
+		return;
+	dk::DepthStencilState ds;
+	ds.setDepthTestEnable(false).setDepthWriteEnable(false);
+	if (mode < 0)
+	{
+		ds.setStencilTestEnable(false);
+	}
+	else if (mode == 1)
+	{
+		ds.setStencilTestEnable(true)
+		    .setStencilFrontCompareOp(DkCompareOp_Always)
+		    .setStencilFrontFailOp(DkStencilOp_Replace)
+		    .setStencilFrontPassOp(DkStencilOp_Replace)
+		    .setStencilFrontDepthFailOp(DkStencilOp_Replace)
+		    .setStencilBackCompareOp(DkCompareOp_Always)
+		    .setStencilBackFailOp(DkStencilOp_Replace)
+		    .setStencilBackPassOp(DkStencilOp_Replace)
+		    .setStencilBackDepthFailOp(DkStencilOp_Replace);
+		nxg.cmd.setStencil(DkFace_FrontAndBack, 0xFF, 1, 0x10);
+	}
+	else
+	{
+		ds.setStencilTestEnable(true)
+		    .setStencilFrontCompareOp(DkCompareOp_NotEqual)
+		    .setStencilFrontFailOp(DkStencilOp_Replace)
+		    .setStencilFrontPassOp(DkStencilOp_Keep)
+		    .setStencilFrontDepthFailOp(DkStencilOp_Keep)
+		    .setStencilBackCompareOp(DkCompareOp_NotEqual)
+		    .setStencilBackFailOp(DkStencilOp_Replace)
+		    .setStencilBackPassOp(DkStencilOp_Keep)
+		    .setStencilBackDepthFailOp(DkStencilOp_Keep);
+		nxg.cmd.setStencil(DkFace_FrontAndBack, 0xFF, 1, 0xFF);
+	}
+	nxg.cmd.bindDepthStencilState(ds);
+	nxg.boundStencil = mode;
+}
+
+// Copia de pantalla completa (modo de blit_fsh.glsl) a la región vx,vy,vw,vh (píxeles de la imagen de destino).
+void drawBlit(Tgt target, u32 srcImage, u32 sampler, const BlitParams &p, int vx, int vy, int vw, int vh)
+{
+	bindTarget(target);
+	bindProgram(Prog::Blit);
+	applyBlend(BM_NONE);
+	applyStencil(-1);
+	nxg.cmd.bindTextures(DkStage_Fragment, 0, dkMakeTextureHandle(srcImage, sampler));
+	nxg.cmd.pushConstants(nxg.uboMem.getGpuAddr() + 0x100, 0x100, 0, sizeof(p), &p);
+	nxg.cmd.setViewports(0, DkViewport{float(vx), float(vy), float(vw), float(vh), 0.0f, 1.0f});
+	nxg.cmd.setScissors(0, DkScissor{u32(vx < 0 ? 0 : vx), u32(vy < 0 ? 0 : vy), u32(vw), u32(vh)});
+	nxg.cmd.draw(DkPrimitive_TriangleStrip, 4, 1, 0, 0);
+	++nxg.frameDraws;
+}
+
+void fillRect(Tgt target, int x, int y, int w, int h, float r, float gg, float b, float a)
+{
+	BlitParams p{};
+	p.rect[0] = r;
+	p.rect[1] = gg;
+	p.rect[2] = b;
+	p.rect[3] = a;
+	p.mode[0] = 3;
+	drawBlit(target, kImgWhite, kSmpNearest, p, x, y, w, h);
+}
+
+void clearStencil(Tgt t)
+{
+	Target *tg = targetOf(t);
+	if (!tg)
+		return;
+	bindTarget(t);
+	nxg.cmd.setScissors(0, DkScissor{0, 0, u32(tg->maxW), u32(tg->maxH)});
+	nxg.cmd.clearDepthStencil(false, 1.0f, 0xFF, 0);
+}
+
+} // namespace nxr
+
+using namespace nxr;
+
+global_variable int s_previousOffscreenState = 0;
+global_variable RECT16 s_previousOffscreen = {0, 0, 0, 0};
+
+internal void NativeRenderer_UpdatePresentationViewport(void);
+internal void NativeRenderer_SyncGpuVRAMToCPU(int x, int y, int w, int h);
+internal void NativeRenderer_GpuPackTargetToVRAM(Tgt source, int x, int y, int w, int h);
+internal void NativeRenderer_LoadTargetFromVRAM(Tgt t, int x, int y);
+
+TextureID NativeRenderer_GetVRAMTexture(void) { return NX_TEX_VRAM; }
+TextureID NativeRenderer_GetWhiteTexture(void) { return NX_TEX_WHITE; }
+
+internal int NativeRenderer_GCD(int a, int b)
+{
+	a = a < 0 ? -a : a;
+	b = b < 0 ? -b : b;
+	while (b != 0)
+	{
+		int t = a % b;
+		a = b;
+		b = t;
+	}
+	return a;
+}
+
+// deko3d avisa aquí de sus errores. Sin este callback, un error de deko3d acaba en un fatal del sistema (pantalla de
+// error y reinicio de la consola). Con él queda en runtime.log y el programa se cierra solo.
+void nxDkDebug(void *, const char *context, DkResult result, const char *message)
+{
+	Platform_LogError("[nx:dk] %s: %s (resultado %d)\n", context ? context : "?", message ? message : "?", int(result));
+	if (result != DkResult_Success)
+		nxFatal("deko3d informó de un error (ver la línea [nx:dk] anterior)");
+}
+
+int NativeRenderer_InitialiseRender(char *windowName, int width, int height, int fullscreen)
+{
+	(void)windowName;
+	(void)fullscreen;
+	const int d = NativeRenderer_GCD(width, height);
+	nxg.presentAspectW = d > 0 ? width / d : 4;
+	nxg.presentAspectH = d > 0 ? height / d : 3;
+	g_windowWidth = kScreenW;
+	g_windowHeight = kScreenH;
+
+	// Ajustes: env.txt y, encima, ajustes.ini (menú − y +).
+	nxSettingsLoad();
+	nxg.scale = nxSettingsActiveScale();
+	nxg.presentLinear = nxSettings()->screenFilter != 0;
+	g_cfg_bilinearFiltering = nxSettings()->texFilter != 0;
+
+	// Profundidad -1..1 como OpenGL (la proyección deja z = 0); origen arriba a la izquierda = fila 0 de memoria,
+	// igual que un FBO de OpenGL.
+	nxPhase("deko3d: creando dispositivo");
+	nxg.device = dk::DeviceMaker{}.setFlags(DkDeviceFlags_DepthMinusOneToOne | DkDeviceFlags_OriginUpperLeft).setCbDebug(nxDkDebug).create();
+	nxg.queue = dk::QueueMaker{nxg.device}.setFlags(DkQueueFlags_Graphics).create();
+
+	dk::ImageLayout fbLayout;
+	dk::ImageLayoutMaker{nxg.device}
+	    // Con volcados (modo de prueba) sin compresión: copyImageToBuffer la lee tal cual.
+	    .setFlags(DkImageFlags_UsageRender | DkImageFlags_UsagePresent | (nxDumpEnabled() ? 0u : DkImageFlags_HwCompression))
+	    .setFormat(DkImageFormat_RGBA8_Unorm)
+	    .setDimensions(kScreenW, kScreenH)
+	    .initialize(fbLayout);
+	const u32 fbSize = alignUp(u32(fbLayout.getSize()), u32(fbLayout.getAlignment()));
+	nxg.fbMem = makeBlock(3 * fbSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+	DkImage const *fbImages[3];
+	for (int i = 0; i < 3; ++i)
+	{
+		nxg.fbs[i].initialize(fbLayout, nxg.fbMem, u32(i) * fbSize);
+		fbImages[i] = &nxg.fbs[i];
+	}
+	nxg.swapchain = dk::SwapchainMaker{nxg.device, nxDisplayWindow(), fbImages, 3}.create();
+	nxg.swapchain.setSwapInterval(1);
+	nxPhase("deko3d: swapchain listo");
+	nxg.acquired = -1;
+
+	nxg.cmd = dk::CmdBufMaker{nxg.device}.setCbAddMem(addMoreCmdMemory).create();
+	for (Slot &s : nxg.slots)
+	{
+		s.cmdMem = makeBlock(kCmdBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+		s.vtxMem = makeBlock(kVtxBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+		s.upMem = makeBlock(kUploadBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+		s.pending = false;
+		s.extraUsed = 0;
+		std::memset(s.extraSize, 0, sizeof(s.extraSize));
+		s.vtxUsed = 0;
+		s.upUsed = 0;
+	}
+	nxg.slot = 0;
+	nxg.secondStart = SDL_GetPerformanceCounter();
+	NATIVE_RENDERER_LOG("deko3d listo: pantalla %dx%d, aspecto %d:%d, resolución interna x%d, filtro %s\n", kScreenW, kScreenH,
+	                    nxg.presentAspectW, nxg.presentAspectH, nxg.scale, nxg.presentLinear ? "lineal" : "nearest");
+	return 1;
+}
+
+internal void NativeRenderer_AcquireScreen(void);
+internal void NativeRenderer_FinishScreen(void);
+
+// Pantalla de inicio del port (logotipo, actualizaciones, JUGAR) antes de que arranque el juego: el hilo del juego
+// se queda aquí presentando a 60 Hz (acquireImage espera al VSync) hasta que el jugador entra o el actualizador sale.
+internal void NativeRenderer_StartScreen(void)
+{
+	static bool shown = false;
+	if (shown)
+		return;
+	shown = true;
+	if (!nxStartScreenBegin())
+		return;
+	nxPhase("pantalla de inicio");
+	while (nxStartScreenPoll())
+	{
+		nxHeartbeat();
+		NativeRenderer_AcquireScreen();
+		NativeRenderer_FinishScreen();
+	}
+	nxPhase("fin de la pantalla de inicio");
+}
+
+int NativeRenderer_InitialisePSX(void)
+{
+	SDL_memset(s_vram.cpuPixels, 0, sizeof(s_vram.cpuPixels));
+	s_vram.cpuDirtyRects[0].x = 0;
+	s_vram.cpuDirtyRects[0].y = 0;
+	s_vram.cpuDirtyRects[0].w = VRAM_WIDTH;
+	s_vram.cpuDirtyRects[0].h = VRAM_HEIGHT;
+	s_vram.cpuDirtyRectCount = 1;
+	SDL_memset(s_vram.gpuNewerTiles, 0, sizeof(s_vram.gpuNewerTiles));
+
+	// Shaders
+	nxg.codeMem = makeBlock(256 * 1024, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
+	u32 codeOffset = 0;
+	loadShader(nxg.psxV, kPsxVsh, sizeof(kPsxVsh), codeOffset);
+	loadShader(nxg.psxF[0], kPsxFsh4, sizeof(kPsxFsh4), codeOffset);
+	loadShader(nxg.psxF[1], kPsxFsh8, sizeof(kPsxFsh8), codeOffset);
+	loadShader(nxg.psxF[2], kPsxFsh16, sizeof(kPsxFsh16), codeOffset);
+	loadShader(nxg.psxF[3], kPsxFsh32, sizeof(kPsxFsh32), codeOffset);
+	loadShader(nxg.quadV, kQuadVsh, sizeof(kQuadVsh), codeOffset);
+	loadShader(nxg.blitF, kBlitFsh, sizeof(kBlitFsh), codeOffset);
+
+	// Imágenes
+	const u32 rt = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+	makeImage(nxg.vram, nxg.vramMem, VRAM_WIDTH, VRAM_HEIGHT, DkImageFormat_RG8_Unorm, rt);
+	makeImage(nxg.vramTmp, nxg.vramTmpMem, VRAM_WIDTH, VRAM_HEIGHT, DkImageFormat_RG8_Unorm, rt);
+	makeImage(nxg.white, nxg.whiteMem, 8, 8, DkImageFormat_RGBA8_Unorm, rt);
+	const int s = nxg.scale;
+	nxg.main.maxW = 640 * s;
+	nxg.main.maxH = 512 * s;
+	nxg.off.maxW = 1024 * s;
+	nxg.off.maxH = 512 * s;
+	for (Target *t : {&nxg.main, &nxg.off})
+	{
+		makeImage(t->color, t->colorMem, t->maxW, t->maxH, DkImageFormat_RGBA8_Unorm, rt);
+		makeImage(t->depth, t->depthMem, t->maxW, t->maxH, DkImageFormat_Z24S8, DkImageFlags_UsageRender);
+		t->w = 0;
+		t->h = 0;
+	}
+	nxg.readMem = makeBlock(kReadbackBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+	nxg.uboMem = makeBlock(0x1000, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+
+	// Descriptores
+	nxg.descMem = makeBlock(0x1000, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+	{
+		DkImageDescriptor *img = (DkImageDescriptor *)nxg.descMem.getCpuAddr();
+		dk::ImageView vVram{nxg.vram}, vMain{nxg.main.color}, vOff{nxg.off.color}, vWhite{nxg.white};
+		dk::ImageDescriptor *d = (dk::ImageDescriptor *)img;
+		d[kImgVram].initialize(vVram);
+		d[kImgMain].initialize(vMain);
+		d[kImgOff].initialize(vOff);
+		d[kImgWhite].initialize(vWhite);
+		dk::SamplerDescriptor *smp = (dk::SamplerDescriptor *)(img + kImgCount);
+		smp[kSmpNearest].initialize(dk::Sampler{}.setFilter(DkFilter_Nearest, DkFilter_Nearest).setWrapMode(DkWrapMode_ClampToEdge, DkWrapMode_ClampToEdge, DkWrapMode_ClampToEdge));
+		smp[kSmpLinear].initialize(dk::Sampler{}.setFilter(DkFilter_Linear, DkFilter_Linear).setWrapMode(DkWrapMode_ClampToEdge, DkWrapMode_ClampToEdge, DkWrapMode_ClampToEdge));
+	}
+
+	resetCmdMemory();
+	nxg.cmd.barrier(DkBarrier_None, DkInvalidateFlags_Descriptors | DkInvalidateFlags_Shader);
+
+	// Blanco (texturas "sin textura") y VRAM a cero en la GPU.
+	fillRect(Tgt::Vram, 0, 0, VRAM_WIDTH, VRAM_HEIGHT, 0.f, 0.f, 0.f, 0.f);
+	{
+		void *cpu;
+		const DkGpuAddr addr = allocUpload(8 * 8 * 4, &cpu);
+		std::memset(cpu, 0xFF, 8 * 8 * 4);
+		nxg.cmd.copyBufferToImage(DkCopyBuf{addr, 0, 0}, dk::ImageView{nxg.white}, DkImageRect{0, 0, 0, 8, 8, 1});
+	}
+	for (Tgt t : {Tgt::Main, Tgt::Off})
+	{
+		Target *tg = targetOf(t);
+		fillRect(t, 0, 0, tg->maxW, tg->maxH, 0.f, 0.f, 0.f, 0.f);
+		clearStencil(t);
+	}
+	nxg.cmd.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+
+	nxg.tgt = Tgt::Main;
+	nxg.prog = Prog::Psx16;
+	nxg.texture = NX_TEX_VRAM;
+	nxg.blend = BM_NONE;
+	nxg.stencilPrim = 0;
+	nxg.scissorOn = false;
+	std::memset(&nxg.psx, 0, sizeof(nxg.psx));
+	nxg.psx.projection[0] = nxg.psx.projection[5] = nxg.psx.projection[10] = nxg.psx.projection[15] = 1.f;
+	nxg.psxDirty = true;
+	nxg.storeMainValid = false;
+	NativeRenderer_UpdatePresentationViewport();
+	nxg.ready = true;
+	nxPhase("deko3d: VRAM, shaders y objetivos listos");
+	NATIVE_RENDERER_LOG("VRAM y objetivos listos (principal %dx%d, fuera de pantalla %dx%d)\n", nxg.main.maxW, nxg.main.maxH, nxg.off.maxW, nxg.off.maxH);
+	NativeRenderer_StartScreen();
+	return 1;
+}
+
+void NativeRenderer_Shutdown(void)
+{
+	if (!nxg.ready)
+		return;
+	nxg.queue.waitIdle();
+	nxg.swapchain.destroy();
+	nxg.ready = false;
+}
+
+void NativeRenderer_ResetDevice(void) { NativeRenderer_UpdatePresentationViewport(); }
+void NativeRenderer_UpdateSwapIntervalState(int swapInterval) { (void)swapInterval; }
+void NativeRenderer_EndGpuFrame(void) {}
+void NativeRenderer_FinishGpuMeasurements(void) {}
+void NativeRenderer_PushDebugLabel(const char *label) { (void)label; }
+void NativeRenderer_PopDebugLabel(void) {}
+
+internal void NativeRenderer_UpdatePresentationViewport(void)
+{
+	if (nxSettings()->aspect == 1)
+	{
+		// 16:9 estirada: toda la pantalla.
+		nxg.presentViewport.x = 0;
+		nxg.presentViewport.y = 0;
+		nxg.presentViewport.w = g_windowWidth;
+		nxg.presentViewport.h = g_windowHeight;
+		return;
+	}
+	int vw = g_windowWidth;
+	int vh = (vw * nxg.presentAspectH) / nxg.presentAspectW;
+	if (vh > g_windowHeight)
+	{
+		vh = g_windowHeight;
+		vw = (vh * nxg.presentAspectW) / nxg.presentAspectH;
+	}
+	nxg.presentViewport.w = vw < 1 ? 1 : vw;
+	nxg.presentViewport.h = vh < 1 ? 1 : vh;
+	nxg.presentViewport.x = (g_windowWidth - nxg.presentViewport.w) / 2;
+	nxg.presentViewport.y = (g_windowHeight - nxg.presentViewport.h) / 2;
+}
+
+internal void NativeRenderer_EnsureTarget(Target &t, int width, int height)
+{
+	if (width < 1)
+		width = 1;
+	if (height < 1)
+		height = 1;
+	if (width * nxg.scale > t.maxW)
+		width = t.maxW / nxg.scale;
+	if (height * nxg.scale > t.maxH)
+		height = t.maxH / nxg.scale;
+	t.w = width;
+	t.h = height;
+}
+
+internal void NativeRenderer_BindMainRenderTarget(void)
+{
+	int width = activeDispEnv.disp.w;
+	int height = activeDispEnv.disp.h;
+	if ((width <= 0) || (height <= 0))
+	{
+		width = activeDrawEnv.clip.w;
+		height = activeDrawEnv.clip.h;
+	}
+	NativeRenderer_EnsureTarget(nxg.main, width, height);
+	nxg.tgt = Tgt::Main;
+}
+
+void NativeRenderer_BeginScene(void)
+{
+	NativePerf_BeginScope(NATIVE_PERF_BUCKET_RENDERER_BEGIN_SCENE);
+	NativeRenderer_UpdatePresentationViewport();
+	NativeRenderer_BindMainRenderTarget();
+	NativeRenderer_UpdateVRAM();
+	if (!activeDrawEnv.isbg)
+	{
+		NativeRenderer_LoadTargetFromVRAM(Tgt::Main, activeDispEnv.disp.x, activeDispEnv.disp.y);
+	}
+	else
+	{
+		clearStencil(Tgt::Main);
+	}
+	nxg.viewport = DkViewport{0.f, 0.f, float(nxg.main.w * nxg.scale), float(nxg.main.h * nxg.scale), 0.f, 1.f};
+	NativePerf_EndScope(NATIVE_PERF_BUCKET_RENDERER_BEGIN_SCENE);
+}
+
+void NativeRenderer_EndScene(void)
+{
+	if (s_previousOffscreenState)
+	{
+		NativeRenderer_SetOffscreenState(&s_previousOffscreen, 0);
+	}
+}
+
+// Dibuja la región de VRAM (x, y) del tamaño del objetivo en el objetivo, boca abajo como en OpenGL.
+internal void NativeRenderer_LoadTargetFromVRAM(Tgt t, int x, int y)
+{
+	Target *tg = targetOf(t);
+	NativeRenderer_UpdateVRAM();
+	BlitParams p{};
+	p.rect[0] = float(x);
+	p.rect[1] = float(y);
+	p.rect[2] = float(tg->w);
+	p.rect[3] = float(tg->h);
+	p.mode[0] = 0;
+	p.mode[1] = 1;
+	drawBlit(t, kImgVram, kSmpNearest, p, 0, 0, tg->w * nxg.scale, tg->h * nxg.scale);
+	clearStencil(t);
+}
+
+//--------------------------------------------------------------------------------------------- estado de dibujo
+
+internal void NativeRenderer_Ortho2D(float left, float right, float bottom, float top, float znear, float zfar)
+{
+	const float a = 2.0f / (right - left);
+	const float b = 2.0f / (top - bottom);
+	const float c = 2.0f / (znear - zfar);
+	const float x = (left + right) / (left - right);
+	const float y = (bottom + top) / (bottom - top);
+	const float z = (znear + zfar) / (znear - zfar);
+	const float ortho[16] = {a, 0, 0, 0, 0, b, 0, 0, 0, 0, c, 0, x, y, z, 1};
+	if (std::memcmp(nxg.psx.projection, ortho, sizeof(ortho)) != 0)
+	{
+		std::memcpy(nxg.psx.projection, ortho, sizeof(ortho));
+		nxg.psxDirty = true;
+	}
+}
+
+internal void NativeRenderer_SetScissorState(int enable) { nxg.scissorOn = enable != 0; }
+
+void NativeRenderer_SetupClipMode(const RECT16 *rect, const DISPENV *displayEnv, int enable)
+{
+	if ((displayEnv->disp.w <= 0) || (displayEnv->disp.h <= 0))
+	{
+		NativeRenderer_SetScissorState(0);
+		return;
+	}
+	if ((rect->w <= 0) || (rect->h <= 0))
+	{
+		// Las áreas de dibujo vacías no dejan pasar ningún píxel.
+		NativeRenderer_SetScissorState(enable != 0);
+		if (enable)
+		{
+			nxg.scissor = DkScissor{0, 0, 0, 0};
+		}
+		return;
+	}
+	const bool scissorOn = enable && (displayEnv->isinter || (rect->x - displayEnv->disp.x > 0 || rect->y - displayEnv->disp.y > 0 ||
+	                                                          rect->w < displayEnv->disp.w || rect->h < displayEnv->disp.h));
+	NativeRenderer_SetScissorState(scissorOn);
+	if (!scissorOn)
+	{
+		return;
+	}
+	const float psxScreenWInv = 1.0f / (float)displayEnv->disp.w;
+	const float psxScreenHInv = 1.0f / (float)displayEnv->disp.h;
+	const float clipRectX = (float)(rect->x - displayEnv->disp.x) * psxScreenWInv;
+	const float clipRectY = (float)(rect->y - displayEnv->disp.y) * psxScreenHInv;
+	const float clipRectW = (float)(rect->w) * psxScreenWInv;
+	const float clipRectH = (float)(rect->h) * psxScreenHInv;
+	const float viewportW = (float)displayEnv->disp.w;
+	const float viewportH = (float)displayEnv->disp.h;
+	// deko3d con OriginUpperLeft + eje Y hacia arriba: la fila 0 del objetivo es la fila 0 del PS1 (no está volteado
+	// como en OpenGL), así que el scissor va sin voltear. Con la fórmula de OpenGL la ventana 3D de la selección de
+	// personaje se recortaba por su reflejo y solo se veía la franja inferior del kart.
+	const int crx = (int)(clipRectX * viewportW);
+	const int cry = (int)(clipRectY * viewportH);
+	const int crw = (int)(clipRectW * viewportW);
+	const int crh = (int)(clipRectH * viewportH);
+	nxg.scissor = DkScissor{u32(crx < 0 ? 0 : crx), u32(cry < 0 ? 0 : cry), u32(crw < 0 ? 0 : crw), u32(crh < 0 ? 0 : crh)};
+}
+
+void NativeRenderer_SetTexture(TextureID texture, TexFormat texFormat)
+{
+	switch (texFormat)
+	{
+	case TF_4_BIT: nxg.prog = Prog::Psx4; break;
+	case TF_8_BIT: nxg.prog = Prog::Psx8; break;
+	case TF_16_BIT: nxg.prog = Prog::Psx16; break;
+	default: nxg.prog = Prog::Psx32; break;
+	}
+	if (g_dbg_texturelessMode)
+	{
+		texture = NX_TEX_WHITE;
+	}
+	nxg.texture = texture == NX_TEX_VRAM ? NX_TEX_VRAM : NX_TEX_WHITE;
+	const s32 bilinear = nxg.prog == Prog::Psx32 ? 0 : g_cfg_bilinearFiltering;
+	if (nxg.psx.flags[0] != bilinear)
+	{
+		nxg.psx.flags[0] = bilinear;
+		nxg.psxDirty = true;
+	}
+	NativeRenderer_SetPSXTextureSemiTransPass(0);
+}
+
+void NativeRenderer_SetOverrideTextureSize(int width, int height)
+{
+	if (nxg.prog != Prog::Psx32 || width <= 0 || height <= 0)
+		return;
+	nxg.psx.texelSize[0] = 1.0f / (float)width;
+	nxg.psx.texelSize[1] = 1.0f / (float)height;
+	nxg.psxDirty = true;
+}
+
+void NativeRenderer_SetPSXTextureSemiTransPass(int pass)
+{
+	if (nxg.psx.flags[1] != pass)
+	{
+		nxg.psx.flags[1] = pass;
+		nxg.psxDirty = true;
+	}
+}
+
+void NativeRenderer_SetPSXTextureOutputSTP(int enabled)
+{
+	if (nxg.psx.flags[3] != enabled)
+	{
+		nxg.psx.flags[3] = enabled;
+		nxg.psxDirty = true;
+	}
+}
+
+void NativeRenderer_SetPSXDrawMaskSet(int maskSet)
+{
+	if (nxg.psx.flags[2] != maskSet)
+	{
+		nxg.psx.flags[2] = maskSet;
+		nxg.psxDirty = true;
+	}
+}
+
+void NativeRenderer_SetStencilMode(int drawPrim) { nxg.stencilPrim = drawPrim ? 1 : 0; }
+void NativeRenderer_SetBlendMode(BlendMode blendMode) { nxg.blend = blendMode; }
+
+void NativeRenderer_SetProjection(const RECT16 *drawRect, const DISPENV *displayEnv, int offscreen)
+{
+	if (offscreen)
+	{
+		NativeRenderer_Ortho2D(0, drawRect->w, drawRect->h, 0, -1.0f, 1.0f);
+		return;
+	}
+	const int displayW = displayEnv->disp.w > 0 ? displayEnv->disp.w : 1;
+	const int displayH = displayEnv->disp.h > 0 ? displayEnv->disp.h : 1;
+	NativeRenderer_Ortho2D(0, displayW, displayH, 0, -1.0f, 1.0f);
+}
+
+void NativeRenderer_UpdateVertexBuffer(const GrVertex *vertices, int num_vertices)
+{
+	NativePerf_BeginScope(NATIVE_PERF_BUCKET_RENDERER_VERTEX_UPLOAD);
+	if ((u32)num_vertices >= MAX_VERTEX_BUFFER_SIZE)
+	{
+		NATIVE_RENDERER_ERROR("%s\n", "MAX_VERTEX_BUFFER_SIZE reached, expect rendering errors");
+		num_vertices = MAX_VERTEX_BUFFER_SIZE;
+	}
+	if (num_vertices <= 0)
+	{
+		NativePerf_EndScope(NATIVE_PERF_BUCKET_RENDERER_VERTEX_UPLOAD);
+		return;
+	}
+	Slot &s = curSlot();
+	const u32 bytes = alignUp(u32(num_vertices) * sizeof(GrVertex), 256);
+	if (s.vtxUsed + bytes > kVtxBytes)
+	{
+		syncGpu();
+		s.vtxUsed = 0;
+	}
+	std::memcpy((u8 *)s.vtxMem.getCpuAddr() + s.vtxUsed, vertices, size_t(num_vertices) * sizeof(GrVertex));
+	nxg.vtxAddr = s.vtxMem.getGpuAddr() + s.vtxUsed;
+	nxg.vtxSize = bytes;
+	nxg.vtxBound = false;
+	s.vtxUsed += bytes;
+	NativePerf_EndScope(NATIVE_PERF_BUCKET_RENDERER_VERTEX_UPLOAD);
+}
+
+void NativeRenderer_DrawTriangles(int start_vertex, int triangles)
+{
+	if (triangles <= 0 || nxg.tgt == Tgt::None)
+		return;
+	NativePerf_BeginScope(NATIVE_PERF_BUCKET_RENDERER_DRAW_TRIANGLES);
+	Target *tg = targetOf(nxg.tgt);
+	bindTarget(nxg.tgt);
+	bindProgram(nxg.prog);
+	if (!nxg.vtxBound)
+	{
+		nxg.cmd.bindVtxBuffer(0, nxg.vtxAddr, nxg.vtxSize);
+		nxg.vtxBound = true;
+	}
+	applyBlend(nxg.blend);
+	applyStencil(nxg.stencilPrim);
+	nxg.cmd.bindTextures(DkStage_Fragment, 0, dkMakeTextureHandle(nxg.texture == NX_TEX_VRAM ? kImgVram : kImgWhite, kSmpNearest));
+	if (nxg.psxDirty)
+	{
+		nxg.cmd.pushConstants(nxg.uboMem.getGpuAddr(), 0x100, 0, sizeof(PsxParams), &nxg.psx);
+		nxg.psxDirty = false;
+	}
+	const int s = nxg.scale;
+	if (tg)
+	{
+		nxg.cmd.setViewports(0, DkViewport{0.f, 0.f, float(tg->w * s), float(tg->h * s), 0.f, 1.f});
+		if (nxg.scissorOn)
+			nxg.cmd.setScissors(0, DkScissor{nxg.scissor.x * s, nxg.scissor.y * s, nxg.scissor.width * s, nxg.scissor.height * s});
+		else
+			nxg.cmd.setScissors(0, DkScissor{0, 0, u32(tg->w * s), u32(tg->h * s)});
+	}
+	nxg.cmd.draw(DkPrimitive_Triangles, u32(triangles) * 3, 1, u32(start_vertex), 0);
+	++nxg.frameDraws;
+	NativePerf_EndScope(NATIVE_PERF_BUCKET_RENDERER_DRAW_TRIANGLES);
+}
+
+//--------------------------------------------------------------------------------------------- VRAM
+
+internal u16 NativeRenderer_PackRGB24ToPSX15(u8 r, u8 g8, u8 b)
+{
+	return (u16)(((r >> 3) & 0x1f) | (((g8 >> 3) & 0x1f) << 5) | (((b >> 3) & 0x1f) << 10));
+}
+
+internal float NativeRenderer_PSXColorComponentFloat(u8 value)
+{
+	const u8 psx8 = (u8)((value >> 3) << 3);
+	return (float)psx8 / 255.0f;
+}
+
+internal int NativeRenderer_ClipVRAMRect(RECT16 *out, int x, int y, int w, int h)
+{
+	if ((w <= 0) || (h <= 0))
+		return 0;
+	if (x < 0)
+	{
+		w += x;
+		x = 0;
+	}
+	if (y < 0)
+	{
+		h += y;
+		y = 0;
+	}
+	if (x + w > VRAM_WIDTH)
+		w = VRAM_WIDTH - x;
+	if (y + h > VRAM_HEIGHT)
+		h = VRAM_HEIGHT - y;
+	if ((w <= 0) || (h <= 0))
+		return 0;
+	out->x = (s16)x;
+	out->y = (s16)y;
+	out->w = (s16)w;
+	out->h = (s16)h;
+	return 1;
+}
+
+internal int NativeRenderer_DirtyRectContains(const RECT16 *outer, const RECT16 *inner)
+{
+	return (outer->x <= inner->x) && (outer->y <= inner->y) && (outer->x + outer->w >= inner->x + inner->w) && (outer->y + outer->h >= inner->y + inner->h);
+}
+
+internal int NativeRenderer_TryMergeDirtyRect(RECT16 *dst, const RECT16 *src)
+{
+	const int dstRight = dst->x + dst->w;
+	const int dstBottom = dst->y + dst->h;
+	const int srcRight = src->x + src->w;
+	const int srcBottom = src->y + src->h;
+	if ((dst->y == src->y) && (dst->h == src->h) && (src->x <= dstRight) && (dst->x <= srcRight))
+	{
+		const int x0 = (src->x < dst->x) ? src->x : dst->x;
+		const int x1 = (srcRight > dstRight) ? srcRight : dstRight;
+		dst->x = (s16)x0;
+		dst->w = (s16)(x1 - x0);
+		return 1;
+	}
+	if ((dst->x == src->x) && (dst->w == src->w) && (src->y <= dstBottom) && (dst->y <= srcBottom))
+	{
+		const int y0 = (src->y < dst->y) ? src->y : dst->y;
+		const int y1 = (srcBottom > dstBottom) ? srcBottom : dstBottom;
+		dst->y = (s16)y0;
+		dst->h = (s16)(y1 - y0);
+		return 1;
+	}
+	return 0;
+}
+
+internal void NativeRenderer_AppendCpuDirtyRect(const RECT16 *rect)
+{
+	for (s32 i = 0; i < s_vram.cpuDirtyRectCount; i++)
+	{
+		if (NativeRenderer_DirtyRectContains(&s_vram.cpuDirtyRects[i], rect))
+			return;
+		if (NativeRenderer_DirtyRectContains(rect, &s_vram.cpuDirtyRects[i]))
+		{
+			s_vram.cpuDirtyRects[i] = *rect;
+			return;
+		}
+		if (NativeRenderer_TryMergeDirtyRect(&s_vram.cpuDirtyRects[i], rect))
+			return;
+	}
+	if (s_vram.cpuDirtyRectCount >= NATIVE_VRAM_DIRTY_RECT_CAP)
+	{
+		NativeRenderer_UpdateVRAM();
+	}
+	if (s_vram.cpuDirtyRectCount < NATIVE_VRAM_DIRTY_RECT_CAP)
+	{
+		s_vram.cpuDirtyRects[s_vram.cpuDirtyRectCount] = *rect;
+		s_vram.cpuDirtyRectCount++;
+	}
+}
+
+internal void NativeRenderer_ClearGpuNewer(const RECT16 &rect)
+{
+	// Solo teselas que el rectángulo cubre enteras: las demás siguen teniendo píxeles de la GPU.
+	const int tileX0 = (rect.x + NATIVE_VRAM_TILE_SIZE - 1) / NATIVE_VRAM_TILE_SIZE;
+	const int tileY0 = (rect.y + NATIVE_VRAM_TILE_SIZE - 1) / NATIVE_VRAM_TILE_SIZE;
+	const int tileX1 = (rect.x + rect.w) / NATIVE_VRAM_TILE_SIZE - 1;
+	const int tileY1 = (rect.y + rect.h) / NATIVE_VRAM_TILE_SIZE - 1;
+	for (int ty = tileY0; ty <= tileY1; ty++)
+		for (int tx = tileX0; tx <= tileX1; tx++)
+		{
+			const int i = ty * NATIVE_VRAM_TILE_COLS + tx;
+			s_vram.gpuNewerTiles[i >> 5] &= ~(1u << (i & 31));
+		}
+}
+
+internal void NativeRenderer_MarkVRAMDirty(int x, int y, int w, int h)
+{
+	RECT16 rect;
+	if (!NativeRenderer_ClipVRAMRect(&rect, x, y, w, h))
+		return;
+	nxg.storeMainValid = false;
+	NativeRenderer_AppendCpuDirtyRect(&rect);
+}
+
+internal void NativeRenderer_MarkGpuVRAMNewer(int x, int y, int w, int h)
+{
+	RECT16 rect;
+	if (!NativeRenderer_ClipVRAMRect(&rect, x, y, w, h))
+		return;
+	const int tileX0 = rect.x / NATIVE_VRAM_TILE_SIZE;
+	const int tileY0 = rect.y / NATIVE_VRAM_TILE_SIZE;
+	const int tileX1 = (rect.x + rect.w - 1) / NATIVE_VRAM_TILE_SIZE;
+	const int tileY1 = (rect.y + rect.h - 1) / NATIVE_VRAM_TILE_SIZE;
+	for (int tileY = tileY0; tileY <= tileY1; tileY++)
+		for (int tileX = tileX0; tileX <= tileX1; tileX++)
+		{
+			const int tileIndex = tileY * NATIVE_VRAM_TILE_COLS + tileX;
+			s_vram.gpuNewerTiles[tileIndex >> 5] |= 1u << (tileIndex & 31);
+		}
+}
+
+internal bool NativeRenderer_AnyGpuNewer(const RECT16 &r)
+{
+	const int tileX0 = r.x / NATIVE_VRAM_TILE_SIZE;
+	const int tileY0 = r.y / NATIVE_VRAM_TILE_SIZE;
+	const int tileX1 = (r.x + r.w - 1) / NATIVE_VRAM_TILE_SIZE;
+	const int tileY1 = (r.y + r.h - 1) / NATIVE_VRAM_TILE_SIZE;
+	for (int tileY = tileY0; tileY <= tileY1; tileY++)
+		for (int tileX = tileX0; tileX <= tileX1; tileX++)
+		{
+			const int tileIndex = tileY * NATIVE_VRAM_TILE_COLS + tileX;
+			if (s_vram.gpuNewerTiles[tileIndex >> 5] & (1u << (tileIndex & 31)))
+				return true;
+		}
+	return false;
+}
+
+void NativeRenderer_ClearVRAM(int x, int y, int w, int h, u8 r, u8 g8, u8 b)
+{
+	if (x < 0 || y < 0 || w <= 0 || h <= 0)
+		return;
+	u16 *dst = s_vram.cpuPixels + x + y * VRAM_WIDTH;
+	const u16 color = NativeRenderer_PackRGB24ToPSX15(r, g8, b);
+	if (x + w > VRAM_WIDTH)
+		w = VRAM_WIDTH - x;
+	if (y + h > VRAM_HEIGHT)
+		h = VRAM_HEIGHT - y;
+	for (int i = 0; i < h; i++)
+	{
+		u16 *tmp = dst;
+		for (int j = 0; j < w; j++)
+			*tmp++ = color;
+		dst += VRAM_WIDTH;
+	}
+	RECT16 rect;
+	if (NativeRenderer_ClipVRAMRect(&rect, x, y, w, h))
+		NativeRenderer_ClearGpuNewer(rect);
+	NativeRenderer_MarkVRAMDirty(x, y, w, h);
+}
+
+void NativeRenderer_Clear(int x, int y, int w, int h, u8 r, u8 g8, u8 b)
+{
+	if ((w <= 0) || (h <= 0) || !nxg.ready)
+		return;
+	int displayX = activeDispEnv.disp.x;
+	int displayY = activeDispEnv.disp.y;
+	int displayW = activeDispEnv.disp.w;
+	int displayH = activeDispEnv.disp.h;
+	if ((displayW <= 0) || (displayH <= 0))
+	{
+		displayX = activeDrawEnv.clip.x;
+		displayY = activeDrawEnv.clip.y;
+		displayW = activeDrawEnv.clip.w;
+		displayH = activeDrawEnv.clip.h;
+	}
+	if ((displayW <= 0) || (displayH <= 0))
+		return;
+	const int overlapX = x > displayX ? x : displayX;
+	const int overlapY = y > displayY ? y : displayY;
+	const int overlapRight = (x + w) < (displayX + displayW) ? (x + w) : (displayX + displayW);
+	const int overlapBottom = (y + h) < (displayY + displayH) ? (y + h) : (displayY + displayH);
+	if ((overlapRight <= overlapX) || (overlapBottom <= overlapY))
+		return;
+	const int scissorX = overlapX - displayX;
+	const int scissorY = overlapY - displayY; // sin voltear (ver NativeRenderer_SetupClipMode)
+	const int scissorW = overlapRight - overlapX;
+	const int scissorH = overlapBottom - overlapY;
+	if (nxg.tgt != Tgt::Main && nxg.tgt != Tgt::Off)
+		return;
+	const int s = nxg.scale;
+	fillRect(nxg.tgt, scissorX * s, scissorY * s, scissorW * s, scissorH * s, NativeRenderer_PSXColorComponentFloat(r),
+	         NativeRenderer_PSXColorComponentFloat(g8), NativeRenderer_PSXColorComponentFloat(b), 0.0f);
+}
+
+void NativeRenderer_SaveVRAM(const char *outputFileName, int x, int y, int width, int height, int bReadFromFrameBuffer)
+{
+	(void)x;
+	(void)y;
+	(void)bReadFromFrameBuffer;
+	NativeRenderer_SyncGpuVRAMToCPU(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+	FILE *fp = fopen(outputFileName, "wb");
+	if (fp == NULL)
+		return;
+	u8 TGAheader[12] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+	u8 header[6] = {(u8)(width % 256), (u8)(width / 256), (u8)(height % 256), (u8)(height / 256), 16, 0};
+	fwrite(TGAheader, 1, 12, fp);
+	fwrite(header, 1, 6, fp);
+	for (int i = 0; i < VRAM_HEIGHT; i++)
+		fwrite(s_vram.cpuPixels + VRAM_WIDTH * (VRAM_HEIGHT - i - 1), sizeof(u16), VRAM_WIDTH, fp);
+	fclose(fp);
+}
+
+// Lo que dibujó la GPU en esa zona baja al espejo de la CPU (espera a la GPU: solo cuando el juego lee VRAM).
+internal void NativeRenderer_SyncGpuVRAMToCPU(int x, int y, int w, int h)
+{
+	RECT16 readRect;
+	if (!nxg.ready || !NativeRenderer_ClipVRAMRect(&readRect, x, y, w, h))
+		return;
+	if (!NativeRenderer_AnyGpuNewer(readRect))
+		return;
+	const int tileX0 = readRect.x / NATIVE_VRAM_TILE_SIZE;
+	const int tileY0 = readRect.y / NATIVE_VRAM_TILE_SIZE;
+	const int tileX1 = (readRect.x + readRect.w - 1) / NATIVE_VRAM_TILE_SIZE;
+	const int tileY1 = (readRect.y + readRect.h - 1) / NATIVE_VRAM_TILE_SIZE;
+	readRect.x = (s16)(tileX0 * NATIVE_VRAM_TILE_SIZE);
+	readRect.y = (s16)(tileY0 * NATIVE_VRAM_TILE_SIZE);
+	readRect.w = (s16)((tileX1 - tileX0 + 1) * NATIVE_VRAM_TILE_SIZE);
+	readRect.h = (s16)((tileY1 - tileY0 + 1) * NATIVE_VRAM_TILE_SIZE);
+
+	// Lo pendiente de la CPU sube antes, para respetar el orden de las órdenes del PS1.
+	NativeRenderer_UpdateVRAM();
+	NativePerf_BeginScope(NATIVE_PERF_BUCKET_FRAMEBUFFER_READBACK);
+	nxg.cmd.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+	nxg.cmd.copyImageToBuffer(dk::ImageView{nxg.vram}, DkImageRect{u32(readRect.x), u32(readRect.y), 0, u32(readRect.w), u32(readRect.h), 1},
+	                        DkCopyBuf{nxg.readMem.getGpuAddr(), 0, 0});
+	nxg.cmd.barrier(DkBarrier_Full, DkInvalidateFlags_L2Cache);
+	syncGpu();
+	++nxg.frameReadbacks;
+	const u16 *src = (const u16 *)nxg.readMem.getCpuAddr();
+	for (int row = 0; row < readRect.h; row++)
+	{
+		std::memcpy(s_vram.cpuPixels + (size_t)(readRect.y + row) * VRAM_WIDTH + readRect.x, src + (size_t)row * readRect.w,
+		            (size_t)readRect.w * sizeof(u16));
+	}
+	for (int tileY = tileY0; tileY <= tileY1; tileY++)
+		for (int tileX = tileX0; tileX <= tileX1; tileX++)
+		{
+			const int tileIndex = tileY * NATIVE_VRAM_TILE_COLS + tileX;
+			s_vram.gpuNewerTiles[tileIndex >> 5] &= ~(1u << (tileIndex & 31));
+		}
+	NativePerf_EndScope(NATIVE_PERF_BUCKET_FRAMEBUFFER_READBACK);
+}
+
+internal int NativeRenderer_RectEquals(const RECT16 *a, const RECT16 *b)
+{
+	return a->x == b->x && a->y == b->y && a->w == b->w && a->h == b->h;
+}
+
+internal void NativeRenderer_FlushOffscreenToVRAM(void)
+{
+	if (s_previousOffscreen.w <= 0 || s_previousOffscreen.h <= 0)
+		return;
+	NativeRenderer_GpuPackTargetToVRAM(Tgt::Off, s_previousOffscreen.x, s_previousOffscreen.y, s_previousOffscreen.w, s_previousOffscreen.h);
+}
+
+void NativeRenderer_SetOffscreenState(const RECT16 *offscreenRect, int enable)
+{
+	const int sameOffscreenRect = NativeRenderer_RectEquals(&s_previousOffscreen, offscreenRect);
+	if (!enable && !s_previousOffscreenState)
+		return;
+	if (enable && s_previousOffscreenState && sameOffscreenRect)
+		return;
+	if (enable)
+	{
+		if (s_previousOffscreenState)
+			NativeRenderer_FlushOffscreenToVRAM();
+		s_previousOffscreenState = 1;
+		NativeRenderer_EnsureTarget(nxg.off, offscreenRect->w, offscreenRect->h);
+		s_previousOffscreen = *offscreenRect;
+		NativeRenderer_LoadTargetFromVRAM(Tgt::Off, offscreenRect->x, offscreenRect->y);
+		nxg.tgt = Tgt::Off;
+	}
+	else
+	{
+		s_previousOffscreenState = 0;
+		NativeRenderer_FlushOffscreenToVRAM();
+		NativeRenderer_BindMainRenderTarget();
+	}
+}
+
+// Empaqueta un objetivo RGBA en la imagen RG8 de la VRAM en la GPU (sin pasar por la CPU).
+internal void NativeRenderer_GpuPackTargetToVRAM(Tgt source, int x, int y, int w, int h)
+{
+	Target *tg = targetOf(source);
+	if (!tg || w <= 0 || h <= 0)
+		return;
+	NativeRenderer_UpdateVRAM();
+	nxg.cmd.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
+	BlitParams p{};
+	p.uvRect[0] = 0.f;
+	p.uvRect[1] = 0.f;
+	p.uvRect[2] = float(tg->w * nxg.scale) / float(tg->maxW);
+	p.uvRect[3] = float(tg->h * nxg.scale) / float(tg->maxH);
+	p.mode[0] = 1;
+	p.mode[1] = 1;
+	drawBlit(Tgt::Vram, source == Tgt::Main ? kImgMain : kImgOff, kSmpNearest, p, x, y, w, h);
+	nxg.cmd.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
+	NativeRenderer_MarkGpuVRAMNewer(x, y, w, h);
+}
+
+void NativeRenderer_StoreFrameBuffer(int x, int y, int w, int h)
+{
+	NativePerf_BeginScope(NATIVE_PERF_BUCKET_FRAMEBUFFER_STORE);
+	NativeRenderer_GpuPackTargetToVRAM(Tgt::Main, x, y, w, h);
+	nxg.storeMainValid = true;
+	nxg.storeMainRect.x = (s16)x;
+	nxg.storeMainRect.y = (s16)y;
+	nxg.storeMainRect.w = (s16)w;
+	nxg.storeMainRect.h = (s16)h;
+	NativePerf_EndScope(NATIVE_PERF_BUCKET_FRAMEBUFFER_STORE);
+}
+
+// MoveImage dentro de la VRAM: si el origen tiene píxeles de la GPU, la copia se hace en la GPU (con una imagen
+// intermedia: origen y destino pueden solaparse) y el destino queda marcado como de la GPU. Así no hay que bajar
+// la VRAM ni esperar a la GPU.
+internal bool NativeRenderer_GpuMoveVRAM(int x, int y, int w, int h, int dstX, int dstY)
+{
+	RECT16 src, dst;
+	if (!NativeRenderer_ClipVRAMRect(&src, x, y, w, h) || !NativeRenderer_ClipVRAMRect(&dst, dstX, dstY, w, h))
+		return true;
+	if (src.w != w || src.h != h || dst.w != w || dst.h != h)
+		return false; // recortes raros: camino de la CPU
+	if (!NativeRenderer_AnyGpuNewer(src))
+		return false;
+	NativeRenderer_UpdateVRAM();
+	nxg.cmd.barrier(DkBarrier_Full, DkInvalidateFlags_Image);
+	const DkImageRect r{u32(x), u32(y), 0, u32(w), u32(h), 1};
+	nxg.cmd.copyImage(dk::ImageView{nxg.vram}, r, dk::ImageView{nxg.vramTmp}, r);
+	nxg.cmd.barrier(DkBarrier_Full, DkInvalidateFlags_Image);
+	nxg.cmd.copyImage(dk::ImageView{nxg.vramTmp}, r, dk::ImageView{nxg.vram}, DkImageRect{u32(dstX), u32(dstY), 0, u32(w), u32(h), 1});
+	nxg.cmd.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+	NativeRenderer_MarkGpuVRAMNewer(dstX, dstY, w, h);
+	nxg.storeMainValid = false;
+	++nxg.frameGpuMoves;
+	return true;
+}
+
+void NativeRenderer_CopyVRAM(u16 *src, int x, int y, int w, int h, int dst_x, int dst_y)
+{
+	int stride = w;
+	if (!src)
+	{
+		if (nxg.ready && NativeRenderer_GpuMoveVRAM(x, y, w, h, dst_x, dst_y))
+			return;
+		NativeRenderer_SyncGpuVRAMToCPU(x, y, w, h);
+		src = s_vram.cpuPixels;
+		stride = VRAM_WIDTH;
+	}
+	src += x + y * stride;
+	u16 *dst = s_vram.cpuPixels + dst_x + dst_y * VRAM_WIDTH;
+	for (int i = 0; i < h; i++)
+	{
+		(std::memmove)(dst, src, w * sizeof(u16));
+		dst += VRAM_WIDTH;
+		src += stride;
+	}
+	RECT16 rect;
+	if (NativeRenderer_ClipVRAMRect(&rect, dst_x, dst_y, w, h))
+		NativeRenderer_ClearGpuNewer(rect);
+	NativeRenderer_MarkVRAMDirty(dst_x, dst_y, w, h);
+}
+
+void NativeRenderer_ReadVRAM(u16 *dst, int x, int y, int dst_w, int dst_h)
+{
+	NativeRenderer_SyncGpuVRAMToCPU(x, y, dst_w, dst_h);
+	u16 *src = s_vram.cpuPixels + x + VRAM_WIDTH * y;
+	for (int i = 0; i < dst_h; i++)
+	{
+		std::memcpy(dst, src, dst_w * sizeof(u16));
+		dst += dst_w;
+		src += VRAM_WIDTH;
+	}
+}
+
+int NativeRenderer_GetVRAMStateSize(void) { return (int)sizeof(s_vram.cpuPixels); }
+
+int NativeRenderer_CaptureVRAMState(void *dst, int dstSize)
+{
+	if ((dst == NULL) || (dstSize < (int)sizeof(s_vram.cpuPixels)))
+		return 0;
+	NativeRenderer_SyncGpuVRAMToCPU(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+	std::memcpy(dst, s_vram.cpuPixels, sizeof(s_vram.cpuPixels));
+	return 1;
+}
+
+int NativeRenderer_RestoreVRAMState(const void *src, int srcSize)
+{
+	local_persist const RECT16 zeroRect = {0, 0, 0, 0};
+	if ((src == NULL) || (srcSize < (int)sizeof(s_vram.cpuPixels)))
+		return 0;
+	std::memcpy(s_vram.cpuPixels, src, sizeof(s_vram.cpuPixels));
+	s_vram.cpuDirtyRectCount = 0;
+	SDL_memset(s_vram.gpuNewerTiles, 0, sizeof(s_vram.gpuNewerTiles));
+	NativeRenderer_MarkVRAMDirty(0, 0, VRAM_WIDTH, VRAM_HEIGHT);
+	nxg.main.w = nxg.main.h = 0;
+	nxg.off.w = nxg.off.h = 0;
+	s_previousOffscreen = zeroRect;
+	s_previousOffscreenState = 0;
+	return 1;
+}
+
+// Sube los rectángulos que escribió la CPU (LoadImage, MoveImage, ClearImage, vídeos) a la imagen de la VRAM.
+void NativeRenderer_UpdateVRAM(void)
+{
+	if (s_vram.cpuDirtyRectCount == 0 || !nxg.ready)
+		return;
+	NativePerf_BeginScope(NATIVE_PERF_BUCKET_RENDERER_UPDATE_VRAM);
+	const s32 rectCount = s_vram.cpuDirtyRectCount;
+	s_vram.cpuDirtyRectCount = 0;
+	nxg.cmd.barrier(DkBarrier_Full, 0);
+	for (s32 i = 0; i < rectCount; i++)
+	{
+		const RECT16 r = s_vram.cpuDirtyRects[i];
+		void *cpu;
+		const u32 rowBytes = u32(r.w) * 2u;
+		const DkGpuAddr addr = allocUpload(rowBytes * u32(r.h), &cpu);
+		u8 *dst = (u8 *)cpu;
+		for (int row = 0; row < r.h; row++)
+		{
+			std::memcpy(dst + (size_t)row * rowBytes, s_vram.cpuPixels + (size_t)(r.y + row) * VRAM_WIDTH + r.x, rowBytes);
+		}
+		nxg.cmd.copyBufferToImage(DkCopyBuf{addr, 0, 0}, dk::ImageView{nxg.vram}, DkImageRect{u32(r.x), u32(r.y), 0, u32(r.w), u32(r.h), 1});
+		++nxg.frameUploads;
+	}
+	nxg.cmd.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+	NativePerf_EndScope(NATIVE_PERF_BUCKET_RENDERER_UPDATE_VRAM);
+}
+
+//--------------------------------------------------------------------------------------------- presentación
+
+// 30 FPS (menú del port): se presenta 1 de cada 2 imágenes del juego. Con el menú abierto no se salta nada.
+internal bool NativeRenderer_SkipThisPresent(void)
+{
+	return nxSettings()->fpsTarget == 30 && (nxg.swapCount & 1u) != 0 && !nxMenuIsOpen() && nxg.acquired < 0;
+}
+
+internal void NativeRenderer_FinishScreen(void);
+
+// Envía el trabajo de una imagen que no se presenta y pasa a la siguiente ranura (como FinishScreen, sin pantalla).
+internal void NativeRenderer_FinishOffFrame(void)
+{
+	Slot &s = curSlot();
+	nxg.queue.submitCommands(nxg.cmd.finishList());
+	nxg.queue.signalFence(s.fence, false);
+	dkQueueFlush(nxg.queue);
+	s.pending = true;
+	nxg.slot = (nxg.slot + 1) % kSlots;
+	Slot &n = curSlot();
+	if (n.pending)
+	{
+		n.fence.wait();
+		n.pending = false;
+	}
+	n.vtxUsed = 0;
+	n.upUsed = 0;
+	resetCmdMemory();
+	nxg.storeMainValid = false;
+}
+
+internal void NativeRenderer_AcquireScreen(void)
+{
+	if (nxg.acquired >= 0)
+		return;
+	nxg.acquired = nxg.queue.acquireImage(nxg.swapchain);
+	nxg.boundTgt = Tgt::None; // la imagen del swapchain cambió
+	fillRect(Tgt::Screen, 0, 0, kScreenW, kScreenH, 0.f, 0.f, 0.f, 1.f);
+}
+
+void NativeRenderer_PresentVRAMRect(int displayX, int displayY, int displayW, int displayH)
+{
+	if (displayW <= 0 || displayH <= 0 || !nxg.ready)
+		return;
+	NativeRenderer_UpdateVRAM();
+	if (NativeRenderer_SkipThisPresent())
+		return; // 30 FPS: esta imagen no se lleva a la pantalla
+	NativeRenderer_AcquireScreen();
+	nxg.cmd.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
+	BlitParams p{};
+	const SDL_Rect &v = nxg.presentViewport;
+	const RECT16 want = {(s16)displayX, (s16)displayY, (s16)displayW, (s16)displayH};
+	if (nxg.storeMainValid && NativeRenderer_RectEquals(&want, &nxg.storeMainRect) && nxg.main.w == displayW && nxg.main.h == displayH)
+	{
+		// Lo que se acaba de guardar es el objetivo principal: se compone desde él (resolución interna xS).
+		p.uvRect[0] = 0.f;
+		p.uvRect[1] = 0.f;
+		p.uvRect[2] = float(nxg.main.w * nxg.scale) / float(nxg.main.maxW);
+		p.uvRect[3] = float(nxg.main.h * nxg.scale) / float(nxg.main.maxH);
+		p.mode[0] = 2;
+		p.mode[1] = 1;
+		drawBlit(Tgt::Screen, kImgMain, nxg.presentLinear ? kSmpLinear : kSmpNearest, p, v.x, v.y, v.w, v.h);
+		nxg.lastPresentFromMain = true;
+	}
+	else
+	{
+		p.rect[0] = float(displayX);
+		p.rect[1] = float(displayY);
+		p.rect[2] = float(displayW);
+		p.rect[3] = float(displayH);
+		p.mode[0] = 0;
+		p.mode[1] = 1; // como todas las copias: v_pos.y = 0 cae en la última fila (sin esto, la intro salía boca abajo)
+		p.mode[2] = nxg.presentLinear ? 1 : 0;
+		drawBlit(Tgt::Screen, kImgVram, kSmpNearest, p, v.x, v.y, v.w, v.h);
+		nxg.lastPresentFromMain = false;
+	}
+	nxg.lastPresent = p;
+	nxg.lastPresentValid = true;
+}
+
+void NativeRenderer_PresentVRAMDisplay(void)
+{
+	NativeRenderer_PresentVRAMRect(activeDispEnv.disp.x, activeDispEnv.disp.y, activeDispEnv.disp.w, activeDispEnv.disp.h);
+}
+
+// Termina la imagen del swapchain: menú del port encima, volcado (modo de prueba), envío, presentación y siguiente
+// ranura (espera a que la GPU haya acabado la imagen que la usó, la de hace 2).
+internal void NativeRenderer_FinishScreen(void)
+{
+	Slot &s = curSlot();
+	nxg.cmd.barrier(DkBarrier_Fragments, 0);
+	{
+		dk::ImageView fbView{nxg.fbs[nxg.acquired]};
+		nxMenuRecord(nxg.device, nxg.queue, nxg.cmd, &fbView, kScreenW, kScreenH, unsigned(nxg.slot));
+		nxg.cmd.barrier(DkBarrier_Fragments, 0);
+	}
+	const bool dumpNow = nxDumpDue() != 0;
+	if (dumpNow)
+	{
+		if (!nxg.dumpMem)
+			nxg.dumpMem = makeBlock(u32(kScreenW) * u32(kScreenH) * 4u, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+		nxg.cmd.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+		nxg.cmd.copyImageToBuffer(dk::ImageView{nxg.fbs[nxg.acquired]}, DkImageRect{0, 0, 0, u32(kScreenW), u32(kScreenH), 1},
+		                          DkCopyBuf{nxg.dumpMem.getGpuAddr(), 0, 0});
+		nxg.cmd.copyImageToBuffer(dk::ImageView{nxg.vram}, DkImageRect{0, 0, 0, VRAM_WIDTH, VRAM_HEIGHT, 1}, DkCopyBuf{nxg.readMem.getGpuAddr(), 0, 0});
+		nxg.cmd.barrier(DkBarrier_Full, DkInvalidateFlags_L2Cache);
+	}
+	nxg.queue.submitCommands(nxg.cmd.finishList());
+	if (dumpNow)
+	{
+		nxg.queue.waitIdle();
+		nxDumpWrite((const u8 *)nxg.dumpMem.getCpuAddr(), kScreenW, kScreenH, (const u8 *)nxg.readMem.getCpuAddr());
+	}
+	nxg.queue.presentImage(nxg.swapchain, nxg.acquired);
+	nxg.acquired = -1;
+	nxg.queue.signalFence(s.fence, false);
+	dkQueueFlush(nxg.queue);
+	s.pending = true;
+
+	nxg.slot = (nxg.slot + 1) % kSlots;
+	Slot &n = curSlot();
+	if (n.pending)
+	{
+		n.fence.wait();
+		n.pending = false;
+	}
+	n.vtxUsed = 0;
+	n.upUsed = 0;
+	resetCmdMemory();
+	nxg.storeMainValid = false;
+}
+
+// Ajustes del menú que se aplican en caliente.
+internal void NativeRenderer_ApplyMenuSettings(void)
+{
+	nxg.presentLinear = nxSettings()->screenFilter != 0;
+	g_cfg_bilinearFiltering = nxSettings()->texFilter != 0;
+	NativeRenderer_UpdatePresentationViewport();
+}
+
+// Menú del port abierto: el hilo del juego se queda aquí (juego en pausa) y se vuelve a presentar la última imagen
+// del juego con el menú encima, a 60 Hz (acquireImage espera al VSync), hasta que se cierre.
+internal void NativeRenderer_MenuPause(void)
+{
+	Platform_Log("[nx:menú] juego en pausa\n");
+	while (nxMenuIsOpen())
+	{
+		nxHeartbeat();
+		if (nxMenuPoll())
+			NativeRenderer_ApplyMenuSettings();
+		NativeRenderer_AcquireScreen();
+		if (nxg.lastPresentValid)
+		{
+			nxg.cmd.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image);
+			BlitParams p = nxg.lastPresent;
+			const SDL_Rect &v = nxg.presentViewport;
+			if (nxg.lastPresentFromMain)
+				drawBlit(Tgt::Screen, kImgMain, nxg.presentLinear ? kSmpLinear : kSmpNearest, p, v.x, v.y, v.w, v.h);
+			else
+			{
+				p.mode[2] = nxg.presentLinear ? 1 : 0;
+				drawBlit(Tgt::Screen, kImgVram, kSmpNearest, p, v.x, v.y, v.w, v.h);
+			}
+		}
+		NativeRenderer_FinishScreen();
+	}
+	NativeRenderer_ApplyMenuSettings();
+	Platform_Log("[nx:menú] sigue el juego\n");
+}
+
+void NativeRenderer_SwapWindow(void)
+{
+	if (!nxg.ready)
+		return;
+	NativePerf_BeginScope(NATIVE_PERF_BUCKET_SWAP_WINDOW);
+	if (NativeRenderer_SkipThisPresent())
+	{
+		// 30 FPS: el trabajo de la imagen se envía a la GPU (la VRAM sigue al día) pero no se presenta; el ritmo lo
+		// marca el reloj de VBlank del juego (60 Hz), así que la lógica no se ralentiza.
+		nxMenuFrame(0);
+		NativeRenderer_FinishOffFrame();
+		++nxg.swapCount;
+		if (nxMenuIsOpen())
+			NativeRenderer_MenuPause();
+		NativePerf_EndScope(NATIVE_PERF_BUCKET_SWAP_WINDOW);
+		return;
+	}
+	++nxg.swapCount;
+	NativeRenderer_AcquireScreen();
+	nxMenuFrame(1);
+	NativeRenderer_FinishScreen();
+
+	++nxg.frames;
+	const u64 now = SDL_GetPerformanceCounter();
+	const u64 freq = SDL_GetPerformanceFrequency();
+	if (now - nxg.secondStart >= 5 * freq)
+	{
+		const double secs = double(now - nxg.secondStart) / double(freq);
+		Platform_Log("[nx:video] %.1f img/s | por imagen: %u dibujos, %u subidas, %u lecturas, %u copias GPU, %u esperas\n",
+		             double(nxg.frames) / secs, nxg.frames ? nxg.frameDraws / nxg.frames : 0, nxg.frames ? nxg.frameUploads / nxg.frames : 0,
+		             nxg.frameReadbacks, nxg.frameGpuMoves, nxg.frameSyncs);
+		nxg.frames = nxg.frameDraws = nxg.frameUploads = nxg.frameReadbacks = nxg.frameGpuMoves = nxg.frameSyncs = 0;
+		nxg.secondStart = now;
+	}
+	nxPerfFrame();
+	static bool firstFrame = true;
+	if (firstFrame)
+	{
+		firstFrame = false;
+		nxPhase("primera imagen presentada");
+	}
+	if (nxMenuIsOpen())
+		NativeRenderer_MenuPause();
+	NativePerf_EndScope(NATIVE_PERF_BUCKET_SWAP_WINDOW);
+}
