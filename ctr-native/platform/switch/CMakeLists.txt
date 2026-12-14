@@ -19,7 +19,11 @@ endif()
 get_filename_component(CTR_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(CTR_NX_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(CTR_NX_ROOT "sdmc:/switch/ctr-nx" CACHE STRING "Carpeta del juego en la SD")
-set(CTR_NX_VERSION "1.0") # versión del port
+set(CTR_NX_VERSION "1.1") # versión del port
+# Online (salas con Supabase, nx_online.cpp): proyecto «CTR-NX Online» (us-east-1). La clave es la PÚBLICA
+# (publishable: segura a la vista; las tablas solo se tocan con las funciones ctr_*). online.ini en la SD la puede cambiar.
+set(CTR_NX_SUPABASE_URL "https://aqdhrmuhvgkhxxtyqxvj.supabase.co" CACHE STRING "URL del proyecto de Supabase (https://<id>.supabase.co)")
+set(CTR_NX_SUPABASE_KEY "sb_publishable_VLXg91cUHbMO-qy0imVL2A_FiUpw4fm" CACHE STRING "Clave pública (anon / publishable) del proyecto de Supabase")
 
 set(ctr_nx_arch -march=armv8-a+crc+crypto -mtune=cortex-a57 -ffunction-sections -fdata-sections -fno-omit-frame-pointer)
 
@@ -63,7 +67,7 @@ set_source_files_properties("${CTR_ROOT}/main.c" PROPERTIES LANGUAGE CXX)
 add_dependencies(ctr_nx_game ctr_nx_shaders)
 target_include_directories(ctr_nx_game PRIVATE "${CTR_NX_DIR}/shim" "${CTR_ROOT}/include" "${CTR_ROOT}" "${sh_gen}")
 target_compile_definitions(ctr_nx_game PRIVATE CTR_NATIVE CTR_INTERNAL CTR_NATIVE_LP64 CTR_60FPS
-    CTR_NATIVE_VERSION="${CTR_NX_VERSION}-nx" CTR_NATIVE_BUILD_ID="ctr-nx" CTR_NX_ROOT="${CTR_NX_ROOT}")
+    CTR_NATIVE_VERSION="${CTR_NX_VERSION}-nx" CTR_NATIVE_BUILD_ID="ctr-nx" CTR_NX_ROOT="${CTR_NX_ROOT}" CTR_NX_ONLINE)
 target_compile_options(ctr_nx_game PRIVATE -x c++ ${ctr_nx_arch} -O2 -fpermissive -fno-strict-aliasing -fwrapv
     -fno-exceptions -fno-rtti -w)
 
@@ -74,12 +78,13 @@ add_library(ctr_nx_platform OBJECT
     nx_threads.cpp
     nx_display.cpp
     nx_disc.cpp nx_autotest.cpp
-    nx_menu.cpp nx_update.cpp)
+    nx_menu.cpp nx_update.cpp nx_online.cpp)
 add_dependencies(ctr_nx_platform ctr_nx_shaders)
 target_include_directories(ctr_nx_platform PRIVATE "${CTR_NX_DIR}" "${CTR_NX_DIR}/shim" "${CTR_NX_DIR}/imgui" "${sh_gen}"
     "${DEVKITPRO}/portlibs/switch/include")
 target_compile_definitions(ctr_nx_platform PRIVATE IMGUI_DISABLE_OBSOLETE_FUNCTIONS IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS)
-target_compile_definitions(ctr_nx_platform PRIVATE CTR_NX_ROOT="${CTR_NX_ROOT}" CTR_NX_VERSION="${CTR_NX_VERSION}")
+target_compile_definitions(ctr_nx_platform PRIVATE CTR_NX_ROOT="${CTR_NX_ROOT}" CTR_NX_VERSION="${CTR_NX_VERSION}"
+    CTR_NX_SUPABASE_URL="${CTR_NX_SUPABASE_URL}" CTR_NX_SUPABASE_KEY="${CTR_NX_SUPABASE_KEY}")
 target_compile_options(ctr_nx_platform PRIVATE ${ctr_nx_arch} -O2 -Wall -Wno-unused-parameter -Wno-sign-compare)
 
 # Menú del port: Dear ImGui 1.92 (MIT, platform/switch/imgui, la misma copia que REO-NX) dibujado con deko3d.

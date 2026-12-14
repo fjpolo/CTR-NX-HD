@@ -1,12 +1,26 @@
 #include <common.h>
 
+#ifdef CTR_NX_ONLINE
+// CTR-NX: fila ONLINE (tras BATTLE) que abre las pantallas online del port (230/MM_Online.c).
+// Su texto usa LNG_ONLINE, una cadena "na" sin uso del archivo de idioma que LOAD_LangFile cambia por "ONLINE".
+void MM_Online_Open(struct RectMenu *mainMenu);
+void MM_Online_Update(struct RectMenu *mainMenu);
+static struct MenuRow mm_rowsMainBasic[8] CTR_PSX_MATCH_SECTION(".data.mm_rowsMainBasic") = {
+    {0x4C, 0, 1, 0, 0}, {0x4D, 0, 2, 1, 1}, {0x4E, 1, 3, 2, 2}, {0x4F, 2, 4, 3, 3}, {0x50, 3, 5, 4, 4}, {LNG_ONLINE, 4, 6, 5, 5}, {0x51, 5, 6, 6, 6}, {RECTMENU_STRING_NONE, 0, 0, 0, 0},
+};
+struct MenuRow mm_rowsMainWithScrapbook[MM_ROWS_MAIN_WITH_SCRAPBOOK] CTR_PSX_MATCH_SECTION(".data.mm_rowsMainWithScrapbook") = {
+    {0x4C, 0, 1, 0, 0}, {0x4D, 0, 2, 1, 1}, {0x4E, 1, 3, 2, 2},  {0x4F, 2, 4, 3, 3},
+    {0x50, 3, 5, 4, 4}, {LNG_ONLINE, 4, 6, 5, 5}, {0x51, 5, 7, 6, 6}, {0x234, 6, 7, 7, 7}, {RECTMENU_STRING_NONE, 0, 0, 0, 0},
+};
+#else
 static struct MenuRow mm_rowsMainBasic[7] CTR_PSX_MATCH_SECTION(".data.mm_rowsMainBasic") = {
     {0x4C, 0, 1, 0, 0}, {0x4D, 0, 2, 1, 1}, {0x4E, 1, 3, 2, 2}, {0x4F, 2, 4, 3, 3}, {0x50, 3, 5, 4, 4}, {0x51, 4, 5, 5, 5}, {RECTMENU_STRING_NONE, 0, 0, 0, 0},
 };
-struct MenuRow mm_rowsMainWithScrapbook[8] CTR_PSX_MATCH_SECTION(".data.mm_rowsMainWithScrapbook") = {
+struct MenuRow mm_rowsMainWithScrapbook[MM_ROWS_MAIN_WITH_SCRAPBOOK] CTR_PSX_MATCH_SECTION(".data.mm_rowsMainWithScrapbook") = {
     {0x4C, 0, 1, 0, 0}, {0x4D, 0, 2, 1, 1}, {0x4E, 1, 3, 2, 2},  {0x4F, 2, 4, 3, 3},
     {0x50, 3, 5, 4, 4}, {0x51, 4, 6, 5, 5}, {0x234, 5, 6, 6, 6}, {RECTMENU_STRING_NONE, 0, 0, 0, 0},
 };
+#endif
 struct RectMenu mm_menuMain CTR_PSX_MATCH_SECTION(".data.mm_menuMain") = {
     .stringIndexTitle = RECTMENU_STRING_NONE,
 
@@ -206,6 +220,9 @@ void MM_MenuProc_Main(struct RectMenu *menu)
 	if (mainMenu->funcState == RECTMENU_FUNC_STATE_UPDATE)
 	{
 		MM_Title_MenuUpdate();
+#ifdef CTR_NX_ONLINE
+		MM_Online_Update(mainMenu);
+#endif
 
 		if (
 		    // main menu, "title" exists, and timer >= 230
@@ -282,6 +299,14 @@ void MM_MenuProc_Main(struct RectMenu *menu)
 	{
 		return;
 	}
+#ifdef CTR_NX_ONLINE
+	// ONLINE: pantallas del juego encima de la escena del título; el menú principal queda oculto hasta volver.
+	if ((mainMenu->rows[mainMenu->rowSelected].stringIndex & MENU_ROW_LNG_MASK) == LNG_ONLINE)
+	{
+		MM_Online_Open(mainMenu);
+		return;
+	}
+#endif
 	// clear flags from game mode
 	GAME_TRACKER->gameMode1 &= ~(BATTLE_MODE | ADVENTURE_MODE | TIME_TRIAL | ADVENTURE_ARENA | ARCADE_MODE | ADVENTURE_CUP);
 

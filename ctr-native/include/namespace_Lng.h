@@ -620,6 +620,9 @@ enum LngStringId
 	LNG_INTERMEDIATE = 0x249,                                   // Intermediate
 	LNG_ADVANCED = 0x24a,                                       // Advanced
 	LNG_TURBOS = 0x24b,                                         // Turbos
+#ifdef CTR_NX_ONLINE
+	LNG_ONLINE = LNG_NA_241, // CTR-NX: cadena sin uso, LOAD_LangFile pone "ONLINE"
+#endif
 };
 
 #endif

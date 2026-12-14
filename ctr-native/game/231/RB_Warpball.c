@@ -60,7 +60,12 @@ void RB_Warpball_Death(struct Thread *t)
 	inst = t->inst;
 	tw = (TrackerWeapon*)(t->object);
 	tw->distFromGround = inst->matrix.t[1];
-	tw->ptrParticle->framesLeftInLife = 0;
+	// Particle_Init devuelve NULL con la reserva de partículas llena (VehPickupItem lo guarda tal cual).
+	// En la PS1 esta escritura caía en la RAM baja sin fallar; en 64 bits es una excepción.
+	if (tw->ptrParticle != NULL)
+	{
+		tw->ptrParticle->framesLeftInLife = 0;
+	}
 	tw->fadeFrame = 0;
 
 	// play sound of warpball death

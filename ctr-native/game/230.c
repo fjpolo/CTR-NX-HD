@@ -148,3 +148,6 @@
 #include "230/MM_HighScore.c"
 #include "230/MM_Scrapbook.c"
 #include "230/MM_Video.c"
+#ifdef CTR_NX_ONLINE
+#include "230/MM_Online.c"
+#endif

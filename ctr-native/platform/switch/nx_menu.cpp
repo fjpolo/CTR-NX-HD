@@ -920,6 +920,7 @@ void drawStart(ImDrawList *dl, float W, float H)
 	buttonHint(dl, ImVec2(fx, H - 44.f), "+", T("Jugar", "Play"));
 }
 
+
 } // namespace
 
 // ================================================================================================ interfaz C
@@ -1302,6 +1303,9 @@ void nxMenuRecord(DkDevice device, DkQueue queue, DkCmdBuf cmd, const DkImageVie
 }
 
 int nxMenuBlocksPad(void) { return g_block.load(); }
+
+// Las pantallas online las dibuja el juego (game/230/MM_Online.c) con su fuente y sus recuadros; solo piden el idioma.
+int nxMenuEnglish(void) { return g_english ? 1 : 0; }
 int nxMenuQuitRequested(void) { return g_quit.load(); }
 int nxMenuAudioPaused(void) { return g_open.load(); }
 int nxMenuVolume(void) { return g_set.volume; }

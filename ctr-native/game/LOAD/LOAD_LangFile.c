@@ -65,4 +65,14 @@ void LOAD_LangFile(s32 bigfilePtr, s32 lang)
 		strArray[i] = CTR_U32_TO_PTR(char *, ((u32)CTR_PTR_TO_U32(strArray[i]) + (u32)CTR_PTR_TO_U32(loadedLng)));
 		i++;
 	} while (i < numStrings);
+#ifdef CTR_NX_ONLINE
+	// CTR-NX: texto de la fila ONLINE del menú principal (en la imagen del NRO: cabe en un Ptr32).
+	{
+		static char s_lngOnline[] = "ONLINE";
+		if (numStrings > LNG_ONLINE)
+		{
+			strArray[LNG_ONLINE] = s_lngOnline;
+		}
+	}
+#endif
 }

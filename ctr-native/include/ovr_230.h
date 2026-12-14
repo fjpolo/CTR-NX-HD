@@ -683,7 +683,12 @@ extern char mm_playerNum4[4];
 extern char mm_playerNum3[4];
 extern char mm_playerNum2[4];
 extern char mm_playerNum1[4];
-extern struct MenuRow mm_rowsMainWithScrapbook[8];
+#ifdef CTR_NX_ONLINE
+#define MM_ROWS_MAIN_WITH_SCRAPBOOK 9 // CTR-NX: + fila ONLINE
+#else
+#define MM_ROWS_MAIN_WITH_SCRAPBOOK 8
+#endif
+extern struct MenuRow mm_rowsMainWithScrapbook[MM_ROWS_MAIN_WITH_SCRAPBOOK];
 extern struct RectMenu mm_menuMain;
 extern struct MenuRow mm_rowsPlayers1P2P[MM_PLAYER_1P2P_SELECTABLE_ROWS + 1];
 extern struct RectMenu mm_menuPlayers1P2P;

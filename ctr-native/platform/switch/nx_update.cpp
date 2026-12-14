@@ -1,6 +1,7 @@
 // CTR-NX: actualizador automático (nx_update.h). Adaptado del de REO-NX (switch/ui/nx_update.cpp): misma verificación,
 // pero sin pantalla de inicio: busca en segundo plano mientras el juego arranca y se maneja desde el menú del port.
 #include "nx_update.h"
+#include "nx_online.h"
 
 #include <curl/curl.h>
 #include <switch.h>
@@ -471,21 +472,16 @@ void threadMain(void *)
 			return;
 		}
 	}
-	const Result sockRc = socketInitializeDefault();
-	const bool sockets = R_SUCCEEDED(sockRc);
-	std::fprintf(stderr, "[nx:update] sockets rc 0x%x\n", (unsigned)sockRc);
-	const bool curl = sockets && curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
+	// Sockets y curl compartidos con el online (nx_online.cpp): cuenta de referencias.
+	const bool curl = nxNetAcquire() != 0;
 	if (curl)
 		work();
 	else
 	{
 		g_phase.store(Phase::Offline);
-		std::fprintf(stderr, "[nx:update] sin red (sockets %d)\n", sockets ? 1 : 0);
+		std::fprintf(stderr, "[nx:update] sin red\n");
 	}
-	if (curl)
-		curl_global_cleanup();
-	if (sockets)
-		socketExit();
+	nxNetRelease();
 }
 
 bool launch()
