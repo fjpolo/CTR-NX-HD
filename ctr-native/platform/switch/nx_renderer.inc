@@ -1349,15 +1349,12 @@ extern "C" int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext
 		    (ctx->inst->thread->modelIndex == DYNAMIC_PLAYER || ctx->inst->thread->modelIndex == DYNAMIC_ROBOT_CAR || ctx->inst->thread->modelIndex == DYNAMIC_GHOST))
 		{
 			drv = (const struct Driver *)ctx->inst->thread->object;
-			const float driftMult = (drv->kartState == KS_DRIFTING) ? 1.35f : 1.0f;
-			const float targetRoll = std::clamp(float(drv->wheelRotation) * (0.09f / 64.f) * driftMult, -0.11f, 0.11f);
-			const float ys = (std::abs(drv->ySpeed) > 120) ? float(drv->ySpeed) : 0.f;
-			const float targetPitch = std::clamp(-ys * 0.00010f, -0.08f, 0.08f);
+			const float driftMult = (drv->kartState == KS_DRIFTING) ? 1.25f : 1.0f;
+			const float targetRoll = std::clamp(float(drv->wheelRotation) * (0.06f / 64.f) * driftMult, -0.075f, 0.075f);
 			auto &tp = s_kartTilt[ctx->inst];
-			tp.first += (targetRoll - tp.first) * 0.12f;
-			tp.second += (targetPitch - tp.second) * 0.12f;
+			tp.first += (targetRoll - tp.first) * 0.15f;
 			roll = tp.first;
-			pitch = tp.second;
+			pitch = 0.f;
 		}
 		const float cr = std::cos(roll), sr = std::sin(roll);
 		const float cp = std::cos(pitch), sp = std::sin(pitch);
