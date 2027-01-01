@@ -3351,6 +3351,10 @@ static int RenderBucket_DrawSplitPrimitiveDepthFadeAtRange(struct RenderBucketDr
 	struct RenderBucketExecuteScratch *scratch = RenderBucket_Scratch();
 	(void)command;
 	RenderBucket_StoreWriterInputs(ctx, tex, activeRange, depthMac0);
+#ifdef __SWITCH__
+	if (NxModern3D_SubmitInstanceTri(ctx, tex))
+		return 0;
+#endif
 
 	if (tex == 0)
 	{
@@ -3629,6 +3633,10 @@ static int RenderBucket_DrawSplitPrimitiveAtRange(struct RenderBucketDrawContext
 	{
 		RenderBucket_StoreWriterInputs(ctx, tex, activeRange, depthMac0);
 	}
+#ifdef __SWITCH__
+	if (NxModern3D_SubmitInstanceTri(ctx, tex))
+		return 0;
+#endif
 
 	// NOTE(aalhendi): Retail tail-calls Instance+0x60 from the generated split
 	// helpers. Native only claims the labels whose generated-UV ABI is modeled.
