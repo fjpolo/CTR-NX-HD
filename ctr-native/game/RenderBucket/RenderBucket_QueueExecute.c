@@ -1,4 +1,15 @@
 #include <common.h>
+
+#ifdef __SWITCH__
+#ifdef __cplusplus
+extern "C" {
+#endif
+int NxModern3D_IsActive(void);
+void NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext *ctx, const struct TextureLayout *tex);
+#ifdef __cplusplus
+}
+#endif
+#endif
 #include <ctr_gte_transfer.h>
 
 #include "RenderBucket_ProjectedBounds.h"
@@ -2641,6 +2652,13 @@ static int RenderBucket_RunContextWriter(struct RenderBucketDrawContext *ctx, u3
 
 static int RenderBucket_DrawInstPrim_NormalAtRange(struct RenderBucketDrawContext *ctx, u32 command, struct TextureLayout *tex, int activeRange, int depthMac0)
 {
+#ifdef __SWITCH__
+	if (NxModern3D_IsActive() && ctx->pb == &GAME_TRACKER->pushBuffer[0] && (ctx->idpp->instFlags & 0x80) == 0)
+	{
+		NxModern3D_SubmitInstanceTri(ctx, tex);
+		return 0;
+	}
+#endif
 	RenderBucket_StoreWriterInputs(ctx, tex, activeRange, depthMac0);
 #ifdef CTR_NATIVE
 	(void)command;
@@ -2795,6 +2813,13 @@ static int RenderBucket_DrawInstPrim_DepthFadeAtRange(struct RenderBucketDrawCon
 #endif
 
 	RenderBucket_StoreWriterInputs(ctx, tex, activeRange, depthMac0);
+#ifdef __SWITCH__
+	if (NxModern3D_IsActive() && ctx->pb == &GAME_TRACKER->pushBuffer[0] && (ctx->idpp->instFlags & 0x80) == 0)
+	{
+		NxModern3D_SubmitInstanceTri(ctx, tex);
+		return 0;
+	}
+#endif
 #ifdef CTR_NATIVE
 	(void)command;
 	// NOTE(aalhendi): Keep native host-safe for missing texture/OT resources,
@@ -2815,6 +2840,13 @@ static int RenderBucket_DrawInstPrim_DepthFadeAtRange(struct RenderBucketDrawCon
 static int RenderBucket_DrawInstPrim_ClampDepthAtRange(struct RenderBucketDrawContext *ctx, u32 command, struct TextureLayout *tex, int activeRange,
                                                        int depthMac0)
 {
+#ifdef __SWITCH__
+	if (NxModern3D_IsActive() && ctx->pb == &GAME_TRACKER->pushBuffer[0] && (ctx->idpp->instFlags & 0x80) == 0)
+	{
+		NxModern3D_SubmitInstanceTri(ctx, tex);
+		return 0;
+	}
+#endif
 	RenderBucket_StoreWriterInputs(ctx, tex, activeRange, depthMac0);
 #ifdef CTR_NATIVE
 	(void)command;

@@ -171,7 +171,7 @@ struct State
 	int slot;
 	dk::MemBlock codeMem;
 	dk::Shader psxV, psxF[4], quadV, blitF, world3dV, world3dF;
-	dk::MemBlock world3dVtxMem;
+	dk::MemBlock world3dVtxMem, instVtxMem;
 	u32 world3dVertCount;
 	const void *world3dCachedMesh;
 	bool modern3dQueued;
@@ -730,6 +730,7 @@ struct HdAtlasRect
 
 internal std::unordered_map<uint64_t, HdAtlasRect> s_hdAtlasMap;
 internal int s_hdAtlasX = 0, s_hdAtlasY = 0, s_hdAtlasRowH = 0;
+internal std::vector<World3DVertex> s_instVerts;
 
 internal HdAtlasRect NxModern3D_GetOrLoadHdTex(const struct TextureLayout *tl)
 {
@@ -1091,6 +1092,88 @@ extern "C" void NxModern3D_QueueLevel(struct PushBuffer *pb, struct Level *level
 	nxg.modern3dUbo.fogColor[3] = 24000.f;
 
 	nxg.modern3dQueued = true;
+	s_instVerts.clear();
+}
+
+extern "C" void NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext *ctx, const struct TextureLayout *tex)
+{
+	if (!NxModern3D_IsActive() || !ctx || !ctx->idpp || !ctx->pb)
+		return;
+	if (s_instVerts.size() >= 65532)
+		return;
+
+	// Read 3 model-space vertices from GTE V0..V2 (already decoded & frame-interpolated)
+	const u32 v0xy = MFC2(0), v0z = MFC2(1);
+	const u32 v1xy = MFC2(2), v1z = MFC2(3);
+	const u32 v2xy = MFC2(4), v2z = MFC2(5);
+	const s16 mv[3][3] = {
+		{(s16)(v0xy & 0xffffu), (s16)(v0xy >> 16), (s16)(v0z & 0xffffu)},
+		{(s16)(v1xy & 0xffffu), (s16)(v1xy >> 16), (s16)(v1z & 0xffffu)},
+		{(s16)(v2xy & 0xffffu), (s16)(v2xy >> 16), (s16)(v2z & 0xffffu)},
+	};
+
+	// Transform model -> camera space via idpp->mvp, then camera -> world space via pb->matrix_Camera
+	const MATRIX &M = ctx->idpp->mvp;
+	const MATRIX &C = ctx->pb->matrix_Camera;
+	float wp[3][3];
+	for (int i = 0; i < 3; ++i)
+	{
+		const float xc = (float(M.m[0][0]) * mv[i][0] + float(M.m[0][1]) * mv[i][1] + float(M.m[0][2]) * mv[i][2]) / 4096.f + float(M.t[0]);
+		const float yc = ((float(M.m[1][0]) * mv[i][0] + float(M.m[1][1]) * mv[i][1] + float(M.m[1][2]) * mv[i][2]) / 4096.f + float(M.t[1])) * (1536.f / 864.f);
+		const float zc = (float(M.m[2][0]) * mv[i][0] + float(M.m[2][1]) * mv[i][1] + float(M.m[2][2]) * mv[i][2]) / 4096.f + float(M.t[2]);
+		wp[i][0] = (float(C.m[0][0]) * xc + float(C.m[0][1]) * yc + float(C.m[0][2]) * zc) / 4096.f + float(C.t[0]);
+		wp[i][1] = (float(C.m[1][0]) * xc + float(C.m[1][1]) * yc + float(C.m[1][2]) * zc) / 4096.f + float(C.t[1]);
+		wp[i][2] = (float(C.m[2][0]) * xc + float(C.m[2][1]) * yc + float(C.m[2][2]) * zc) / 4096.f + float(C.t[2]);
+	}
+
+	float nx = (wp[1][1] - wp[0][1]) * (wp[2][2] - wp[0][2]) - (wp[1][2] - wp[0][2]) * (wp[2][1] - wp[0][1]);
+	float ny = (wp[1][2] - wp[0][2]) * (wp[2][0] - wp[0][0]) - (wp[1][0] - wp[0][0]) * (wp[2][2] - wp[0][2]);
+	float nz = (wp[1][0] - wp[0][0]) * (wp[2][1] - wp[0][1]) - (wp[1][1] - wp[0][1]) * (wp[2][0] - wp[0][0]);
+	const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+	if (len > 1e-4f) { nx /= len; ny /= len; nz /= len; }
+	else { nx = 0.f; ny = 1.f; nz = 0.f; }
+
+	const u32 cols[3] = {(u32)ctx->tempColor[1], (u32)ctx->tempColor[2], (u32)ctx->tempColor[3]};
+	const u8 us[3] = {tex ? tex->u0 : (u8)0, tex ? tex->u1 : (u8)0, tex ? tex->u2 : (u8)0};
+	const u8 vs[3] = {tex ? tex->v0 : (u8)0, tex ? tex->v1 : (u8)0, tex ? tex->v2 : (u8)0};
+	const HdAtlasRect hd = tex ? NxModern3D_GetOrLoadHdTex(tex) : HdAtlasRect{false, 0.f, 0.f, 0.f, 0.f};
+	u8 uMin = 0, vMin = 0, uMax = 1, vMax = 1;
+	if (hd.valid && tex)
+	{
+		uMin = std::min(std::min(tex->u0, tex->u1), std::min(tex->u2, tex->u3));
+		vMin = std::min(std::min(tex->v0, tex->v1), std::min(tex->v2, tex->v3));
+		uMax = std::max(std::max(tex->u0, tex->u1), std::max(tex->u2, tex->u3));
+		vMax = std::max(std::max(tex->v0, tex->v1), std::max(tex->v2, tex->v3));
+		if (uMax <= uMin) uMax = uMin + 1;
+		if (vMax <= vMin) vMax = vMin + 1;
+	}
+
+	for (int i = 0; i < 3; ++i)
+	{
+		World3DVertex wv{};
+		wv.x = wp[i][0]; wv.y = wp[i][1]; wv.z = wp[i][2];
+		wv.nx = nx; wv.ny = ny; wv.nz = nz;
+		wv.r = (u8)(cols[i] & 0xffu);
+		wv.g = (u8)((cols[i] >> 8) & 0xffu);
+		wv.b = (u8)((cols[i] >> 16) & 0xffu);
+		wv.a = 255;
+		if (hd.valid)
+		{
+			wv.u = hd.u0 + (float(us[i] - uMin) / float(uMax - uMin)) * (hd.u1 - hd.u0);
+			wv.v = hd.v0 + (float(vs[i] - vMin) / float(vMax - vMin)) * (hd.v1 - hd.v0);
+			wv.pad = 1;
+		}
+		else
+		{
+			wv.u = float(us[i]);
+			wv.v = float(vs[i]);
+			wv.pad = 0;
+		}
+		wv.tpage = tex ? tex->tpage : 0;
+		wv.clut = tex ? tex->clut : 0;
+		wv.flags = (tex ? 1u : 0u) | 4u; // isKart/Instance specular + rim
+		s_instVerts.push_back(wv);
+	}
 }
 
 extern "C" void NxModern3D_DrawLevel(void)
@@ -1155,6 +1238,21 @@ extern "C" void NxModern3D_DrawLevel(void)
 	nxg.cmd.bindVtxBuffer(0, nxg.world3dVtxMem.getGpuAddr(), nxg.world3dVtxMem.getSize());
 
 	nxg.cmd.draw(DkPrimitive_Triangles, nxg.world3dVertCount, 1, 0, 0);
+
+	if (!s_instVerts.empty())
+	{
+		const u32 instBytes = (u32)(s_instVerts.size() * sizeof(World3DVertex));
+		const u32 instAligned = alignUp(instBytes, DK_MEMBLOCK_ALIGNMENT);
+		if (!nxg.instVtxMem || nxg.instVtxMem.getSize() < instAligned)
+		{
+			if (nxg.instVtxMem)
+				nxg.queue.waitIdle();
+			nxg.instVtxMem = makeBlock(std::max(instAligned, 512u * 1024u), DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+		}
+		std::memcpy(nxg.instVtxMem.getCpuAddr(), s_instVerts.data(), instBytes);
+		nxg.cmd.bindVtxBuffer(0, nxg.instVtxMem.getGpuAddr(), nxg.instVtxMem.getSize());
+		nxg.cmd.draw(DkPrimitive_Triangles, (u32)s_instVerts.size(), 1, 0, 0);
+	}
 
 	static bool s_loggedOnce = false;
 	if (!s_loggedOnce)
