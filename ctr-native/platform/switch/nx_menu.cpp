@@ -18,6 +18,8 @@
 #include <cstring>
 #include <cfloat>
 
+extern "C" int NxModern3D_DumpCurrentLevelTextures(void);
+
 namespace
 {
 
@@ -162,6 +164,7 @@ enum RowId
 {
 	kRowPreset,
 	kRowModern3d,
+	kRowDumpTex,
 	kRowScale,
 	kRowScreenFilter,
 	kRowTexFilter,
@@ -211,6 +214,9 @@ int rowsOf(int section, Row *rows)
 		              T("Renderiza la pista en 3D real en la GPU con iluminación, niebla, Z-buffer y 16:9 real.",
 		                "Renders the track in true GPU 3D with lighting, specular, fog, Z-buffer and true 16:9."));
 		std::snprintf(m3.value, sizeof m3.value, "%s", g_set.modern3d ? T("SÍ", "ON") : "NO");
+		add(Row::Action, kRowDumpTex, T("Volcar texturas de pista", "Dump track textures"),
+		    T("Exporta las texturas de la pista actual a sdmc:/switch/ctr-nx/modern/dump/ para crear packs HD.",
+		      "Exports the current track's textures to sdmc:/switch/ctr-nx/modern/dump/ for HD texture packs."));
 		Row &s = add(Row::Choice, kRowScale, T("Resolución interna", "Internal resolution"),
 		             T("Cuántas veces la resolución de la PS1 se dibuja el juego (x3 = 1920x1440). Más alta: más nítido y más trabajo de GPU.",
 		               "How many times the PS1 resolution the game is drawn at (x3 = 1920x1440). Higher: sharper and more GPU work."));
@@ -331,6 +337,13 @@ bool stepRow(const Row &r, int dir)
 		return true;
 	}
 	case kRowModern3d: g_set.modern3d ^= 1; return true;
+	case kRowDumpTex:
+		if (dir == 0)
+		{
+			const int n = NxModern3D_DumpCurrentLevelTextures();
+			std::snprintf(g_status, sizeof g_status, n > 0 ? T("Texturas volcadas: %d", "Dumped textures: %d") : T("Entra en una pista primero.", "Enter a track first."), n);
+		}
+		return false;
 	case kRowScale:
 		g_set.scale = dir == 0 ? (g_set.scale % 4) + 1 : clampi(g_set.scale + d, 1, 4);
 		return true;

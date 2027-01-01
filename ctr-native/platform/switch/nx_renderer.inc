@@ -21,6 +21,7 @@
 #include "nx_dk_shaders.h"
 #include "platform/switch/nx_display.h"
 #include "platform/switch/nx_menu.h"
+#include "platform/switch/nx_modern_assets.hpp"
 
 #define NATIVE_VRAM_DIRTY_RECT_CAP 128
 #define NATIVE_VRAM_TILE_SIZE      8
@@ -66,7 +67,8 @@ enum : u32
 	kImgMain = 1,
 	kImgOff = 2,
 	kImgWhite = 3,
-	kImgCount = 4
+	kImgHdAtlas = 4,
+	kImgCount = 5
 };
 // Descriptores de muestreador
 enum : u32
@@ -177,8 +179,8 @@ struct State
 	int modern3dTargetW, modern3dTargetH;
 	dk::MemBlock descMem;
 	dk::MemBlock uboMem;
-	dk::MemBlock vramMem, vramTmpMem, whiteMem;
-	dk::Image vram, vramTmp, white;
+	dk::MemBlock vramMem, vramTmpMem, whiteMem, hdAtlasMem;
+	dk::Image vram, vramTmp, white, hdAtlas;
 	Target main, off;
 	dk::MemBlock readMem;
 	dk::MemBlock dumpMem; // modo de prueba: imagen presentada (1280x720 RGBA8)
@@ -637,6 +639,7 @@ int NativeRenderer_InitialisePSX(void)
 	makeImage(nxg.vram, nxg.vramMem, VRAM_WIDTH, VRAM_HEIGHT, DkImageFormat_RG8_Unorm, rt);
 	makeImage(nxg.vramTmp, nxg.vramTmpMem, VRAM_WIDTH, VRAM_HEIGHT, DkImageFormat_RG8_Unorm, rt);
 	makeImage(nxg.white, nxg.whiteMem, 8, 8, DkImageFormat_RGBA8_Unorm, rt);
+	makeImage(nxg.hdAtlas, nxg.hdAtlasMem, 2048, 2048, DkImageFormat_RGBA8_Unorm, rt);
 	nxg.main.maxW = 640 * 4;
 	nxg.main.maxH = 512 * 4;
 	nxg.off.maxW = 1024 * 4;
@@ -655,12 +658,13 @@ int NativeRenderer_InitialisePSX(void)
 	nxg.descMem = makeBlock(0x1000, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
 	{
 		DkImageDescriptor *img = (DkImageDescriptor *)nxg.descMem.getCpuAddr();
-		dk::ImageView vVram{nxg.vram}, vMain{nxg.main.color}, vOff{nxg.off.color}, vWhite{nxg.white};
+		dk::ImageView vVram{nxg.vram}, vMain{nxg.main.color}, vOff{nxg.off.color}, vWhite{nxg.white}, vHd{nxg.hdAtlas};
 		dk::ImageDescriptor *d = (dk::ImageDescriptor *)img;
 		d[kImgVram].initialize(vVram);
 		d[kImgMain].initialize(vMain);
 		d[kImgOff].initialize(vOff);
 		d[kImgWhite].initialize(vWhite);
+		d[kImgHdAtlas].initialize(vHd);
 		dk::SamplerDescriptor *smp = (dk::SamplerDescriptor *)(img + kImgCount);
 		smp[kSmpNearest].initialize(dk::Sampler{}.setFilter(DkFilter_Nearest, DkFilter_Nearest).setWrapMode(DkWrapMode_ClampToEdge, DkWrapMode_ClampToEdge, DkWrapMode_ClampToEdge));
 		smp[kSmpLinear].initialize(dk::Sampler{}.setFilter(DkFilter_Linear, DkFilter_Linear).setWrapMode(DkWrapMode_ClampToEdge, DkWrapMode_ClampToEdge, DkWrapMode_ClampToEdge));
@@ -703,8 +707,10 @@ int NativeRenderer_InitialisePSX(void)
 	return 1;
 }
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
+#include <unordered_map>
 
 extern "C" int NxModern3D_IsActive(void)
 {
@@ -714,6 +720,81 @@ extern "C" int NxModern3D_IsActive(void)
 extern "C" int NxModern3D_HasQueued(void)
 {
 	return nxg.modern3dQueued ? 1 : 0;
+}
+
+struct HdAtlasRect
+{
+	bool valid;
+	float u0, v0, u1, v1;
+};
+
+internal std::unordered_map<uint64_t, HdAtlasRect> s_hdAtlasMap;
+internal int s_hdAtlasX = 0, s_hdAtlasY = 0, s_hdAtlasRowH = 0;
+
+internal HdAtlasRect NxModern3D_GetOrLoadHdTex(const struct TextureLayout *tl)
+{
+	HdAtlasRect empty{false, 0.f, 0.f, 0.f, 0.f};
+	if (!tl)
+		return empty;
+
+	const u8 umin = std::min(std::min(tl->u0, tl->u1), std::min(tl->u2, tl->u3));
+	const u8 vmin = std::min(std::min(tl->v0, tl->v1), std::min(tl->v2, tl->v3));
+	const u8 umax = std::max(std::max(tl->u0, tl->u1), std::max(tl->u2, tl->u3));
+	const u8 vmax = std::max(std::max(tl->v0, tl->v1), std::max(tl->v2, tl->v3));
+	const uint64_t key = nxm::makeTexKey(tl->tpage, tl->clut, umin, vmin, umax, vmax);
+
+	auto it = s_hdAtlasMap.find(key);
+	if (it != s_hdAtlasMap.end())
+		return it->second;
+
+	char fname[96], fullPath[256];
+	nxm::formatTexName(fname, sizeof fname, tl->tpage, tl->clut, umin, vmin, umax, vmax);
+	snprintf(fullPath, sizeof fullPath, CTR_NX_ROOT "/modern/textures/%s", fname);
+
+	int w = 0, h = 0;
+	std::vector<uint8_t> pixels;
+	if (!nxm::loadRgbaImage(fullPath, w, h, pixels) || w > 512 || h > 512)
+	{
+		s_hdAtlasMap[key] = empty;
+		return empty;
+	}
+
+	if (s_hdAtlasX + w > 2048)
+	{
+		s_hdAtlasX = 0;
+		s_hdAtlasY += s_hdAtlasRowH;
+		s_hdAtlasRowH = 0;
+	}
+	if (s_hdAtlasY + h > 2048)
+	{
+		s_hdAtlasMap[key] = empty;
+		return empty;
+	}
+
+	const u32 bytes = (u32)(w * h * 4);
+	void *cpu = nullptr;
+	const DkGpuAddr addr = allocUpload(bytes, &cpu);
+	if (cpu)
+	{
+		std::memcpy(cpu, pixels.data(), bytes);
+		nxg.cmd.copyBufferToImage(DkCopyBuf{addr, 0, 0}, dk::ImageView{nxg.hdAtlas},
+		                          DkImageRect{u32(s_hdAtlasX), u32(s_hdAtlasY), 0, u32(w), u32(h), 1});
+		nxg.cmd.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+	}
+
+	HdAtlasRect rect;
+	rect.valid = true;
+	rect.u0 = (float(s_hdAtlasX) + 0.5f) / 2048.f;
+	rect.v0 = (float(s_hdAtlasY) + 0.5f) / 2048.f;
+	rect.u1 = (float(s_hdAtlasX + w) - 0.5f) / 2048.f;
+	rect.v1 = (float(s_hdAtlasY + h) - 0.5f) / 2048.f;
+	s_hdAtlasX += w;
+	if (h > s_hdAtlasRowH)
+		s_hdAtlasRowH = h;
+
+	s_hdAtlasMap[key] = rect;
+	NATIVE_RENDERER_LOG("Modern 3D: loaded HD texture %s (%dx%d)\n", fname, w, h);
+	return rect;
 }
 
 internal void NxModern3D_BuildLevelCache(struct Level *level)
@@ -728,11 +809,63 @@ internal void NxModern3D_BuildLevelCache(struct Level *level)
 
 	nxg.world3dCachedMesh = (const void *)mesh->ptrQuadBlockArray;
 	nxg.world3dVertCount = 0;
+	s_hdAtlasMap.clear();
+	s_hdAtlasX = 0;
+	s_hdAtlasY = 0;
+	s_hdAtlasRowH = 0;
+	nxm::ensureModernDirs();
 
+	std::vector<World3DVertex> out;
+
+	// Stage B: Optional custom .obj level mesh replacement (sdmc:/switch/ctr-nx/modern/models/level_<id>.obj)
+	if (GAME_TRACKER)
+	{
+		char objPath[256];
+		snprintf(objPath, sizeof objPath, CTR_NX_ROOT "/modern/models/level_%d.obj", (int)GAME_TRACKER->levelID);
+		std::vector<nxm::ObjMeshVertex> objVerts;
+		if (nxm::loadObjMesh(objPath, objVerts))
+		{
+			char objTexPath[256];
+			snprintf(objTexPath, sizeof objTexPath, CTR_NX_ROOT "/modern/models/level_%d.png", (int)GAME_TRACKER->levelID);
+			int tw = 0, th = 0;
+			std::vector<uint8_t> tpix;
+			bool hasObjTex = false;
+			if (nxm::loadRgbaImage(objTexPath, tw, th, tpix) && tw <= 2048 && th <= 2048)
+			{
+				void *cpu = nullptr;
+				const DkGpuAddr addr = allocUpload((u32)(tw * th * 4), &cpu);
+				if (cpu)
+				{
+					std::memcpy(cpu, tpix.data(), (size_t)tw * (size_t)th * 4);
+					nxg.cmd.copyBufferToImage(DkCopyBuf{addr, 0, 0}, dk::ImageView{nxg.hdAtlas},
+					                          DkImageRect{0, 0, 0, u32(tw), u32(th), 1});
+					nxg.cmd.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+					hasObjTex = true;
+				}
+			}
+
+			out.reserve(objVerts.size());
+			for (const auto &ov : objVerts)
+			{
+				World3DVertex wv{};
+				wv.x = ov.x; wv.y = ov.y; wv.z = ov.z;
+				wv.nx = ov.nx; wv.ny = ov.ny; wv.nz = ov.nz;
+				wv.r = 128; wv.g = 128; wv.b = 128; wv.a = 255;
+				wv.u = hasObjTex ? (ov.u * float(tw) / 2048.f) : 0.f;
+				wv.v = hasObjTex ? (ov.v * float(th) / 2048.f) : 0.f;
+				wv.flags = hasObjTex ? 1u : 0u;
+				wv.pad = hasObjTex ? 1u : 0u;
+				out.push_back(wv);
+			}
+			NATIVE_RENDERER_LOG("Modern 3D: loaded custom OBJ mesh %s (%zu tris)\n", objPath, out.size() / 3);
+		}
+	}
+
+	if (out.empty())
+	{
 	const struct QuadBlock *qbs = (const struct QuadBlock *)CTR_PTR_TO_HOST(mesh->ptrQuadBlockArray);
 	const struct LevVertex *verts = (const struct LevVertex *)CTR_PTR_TO_HOST(mesh->ptrVertexArray);
 
-	std::vector<World3DVertex> out;
 	out.reserve((size_t)mesh->numQuadBlock * 24u);
 
 	static const int kQuadIdx[4][4] = {
@@ -806,6 +939,18 @@ internal void NxModern3D_BuildLevelCache(struct Level *level)
 			const u16 tpage = tl ? tl->tpage : 0;
 			const u16 clut = tl ? tl->clut : 0;
 			const u16 mflags = (tl ? 1u : 0u) | (isWater ? 8u : 0u);
+			const HdAtlasRect hd = tl ? NxModern3D_GetOrLoadHdTex(tl) : HdAtlasRect{false, 0.f, 0.f, 0.f, 0.f};
+
+			u8 uMin = 0, vMin = 0, uMax = 1, vMax = 1;
+			if (hd.valid && tl)
+			{
+				uMin = std::min(std::min(tl->u0, tl->u1), std::min(tl->u2, tl->u3));
+				vMin = std::min(std::min(tl->v0, tl->v1), std::min(tl->v2, tl->v3));
+				uMax = std::max(std::max(tl->u0, tl->u1), std::max(tl->u2, tl->u3));
+				vMax = std::max(std::max(tl->v0, tl->v1), std::max(tl->v2, tl->v3));
+				if (uMax <= uMin) uMax = uMin + 1;
+				if (vMax <= vMin) vMax = vMin + 1;
+			}
 
 			const struct LevVertex *qv[4] = {
 				&verts[qb.index[kQuadIdx[q][0]]],
@@ -858,8 +1003,20 @@ internal void NxModern3D_BuildLevelCache(struct Level *level)
 					wv.g = qv[k]->color_hi[1];
 					wv.b = qv[k]->color_hi[2];
 					wv.a = qv[k]->color_hi[3];
-					wv.u = float(uCorners[k]);
-					wv.v = float(vCorners[k]);
+					if (hd.valid)
+					{
+						const float tu = float(uCorners[k] - uMin) / float(uMax - uMin);
+						const float tv = float(vCorners[k] - vMin) / float(vMax - vMin);
+						wv.u = hd.u0 + tu * (hd.u1 - hd.u0);
+						wv.v = hd.v0 + tv * (hd.v1 - hd.v0);
+						wv.pad = 1;
+					}
+					else
+					{
+						wv.u = float(uCorners[k]);
+						wv.v = float(vCorners[k]);
+						wv.pad = 0;
+					}
 					wv.tpage = tpage;
 					wv.clut = clut;
 					wv.flags = mflags;
@@ -867,6 +1024,7 @@ internal void NxModern3D_BuildLevelCache(struct Level *level)
 				}
 			}
 		}
+	}
 	}
 
 	if (out.empty())
@@ -968,6 +1126,7 @@ extern "C" void NxModern3D_DrawLevel(void)
 	nxg.cmd.pushConstants(nxg.uboMem.getGpuAddr() + 0x200, 0x100, 0, sizeof(World3DUbo), &nxg.modern3dUbo);
 
 	nxg.cmd.bindTextures(DkStage_Fragment, 0, dkMakeTextureHandle(kImgVram, kSmpNearest));
+	nxg.cmd.bindTextures(DkStage_Fragment, 1, dkMakeTextureHandle(kImgHdAtlas, kSmpLinear));
 
 	dk::RasterizerState rs;
 	rs.setCullMode(DkFace_None);
@@ -1011,6 +1170,114 @@ extern "C" void NxModern3D_DrawLevel(void)
 	nxg.blendApplied = false;
 	nxg.boundStencil = -2;
 	nxg.vtxBound = false;
+}
+
+extern "C" int NxModern3D_DumpCurrentLevelTextures(void)
+{
+	if (!GAME_TRACKER || !GAME_TRACKER->level1 || !GAME_TRACKER->level1->ptr_mesh_info)
+		return 0;
+	struct mesh_info *mesh = GAME_TRACKER->level1->ptr_mesh_info;
+	if (!mesh->ptrQuadBlockArray || mesh->numQuadBlock <= 0)
+		return 0;
+
+	nxm::ensureModernDirs();
+	char dirPath[256];
+	snprintf(dirPath, sizeof dirPath, CTR_NX_ROOT "/modern/dump/level_%d", (int)GAME_TRACKER->levelID);
+	nxm::ensureDir(dirPath);
+
+	const struct QuadBlock *qbs = (const struct QuadBlock *)CTR_PTR_TO_HOST(mesh->ptrQuadBlockArray);
+	std::unordered_map<uint64_t, bool> seen;
+	int dumped = 0;
+
+	for (int qi = 0; qi < mesh->numQuadBlock; ++qi)
+	{
+		const struct QuadBlock &qb = qbs[qi];
+		for (int q = 0; q < 4; ++q)
+		{
+			const u32 rawTex = qb.ptr_texture_mid[q] ? (u32)CTR_PTR_TO_U32(qb.ptr_texture_mid[q])
+			                                         : (qb.ptr_texture_low ? (u32)CTR_PTR_TO_U32(qb.ptr_texture_low) : 0u);
+			if (rawTex == 0u)
+				continue;
+			const struct TextureLayout *tl = nullptr;
+			if ((rawTex & 1u) != 0u)
+			{
+				const CTR_P32(struct TextureLayout *) *animPtr = CTR_U32_TO_PTR(const CTR_P32(struct TextureLayout *) *, rawTex - 1u);
+				tl = *animPtr ? (const struct TextureLayout *)CTR_PTR_TO_HOST(*animPtr) : nullptr;
+			}
+			else
+			{
+				tl = (const struct TextureLayout *)CTR_PTR_TO_HOST(qb.ptr_texture_mid[q] ? qb.ptr_texture_mid[q] : qb.ptr_texture_low);
+			}
+			if (!tl || (tl->tpage & 0xfe00u) != 0u)
+				continue;
+
+			const u8 uMin = std::min(std::min(tl->u0, tl->u1), std::min(tl->u2, tl->u3));
+			const u8 vMin = std::min(std::min(tl->v0, tl->v1), std::min(tl->v2, tl->v3));
+			const u8 uMax = std::max(std::max(tl->u0, tl->u1), std::max(tl->u2, tl->u3));
+			const u8 vMax = std::max(std::max(tl->v0, tl->v1), std::max(tl->v2, tl->v3));
+			const uint64_t key = nxm::makeTexKey(tl->tpage, tl->clut, uMin, vMin, uMax, vMax);
+			if (seen.count(key))
+				continue;
+			seen[key] = true;
+
+			const int w = (int)uMax - (int)uMin + 1;
+			const int h = (int)vMax - (int)vMin + 1;
+			if (w <= 0 || h <= 0 || w > 256 || h > 256)
+				continue;
+
+			const int bits = (tl->tpage >> 7) & 3;
+			const int pageX = (tl->tpage & 15) * 64;
+			const int pageY = ((tl->tpage >> 4) & 1) * 256;
+			const int clutX = (tl->clut & 63) * 16;
+			const int clutY = (tl->clut >> 6) & 511;
+
+			std::vector<u8> rgba((size_t)w * (size_t)h * 4);
+			for (int y = 0; y < h; ++y)
+			{
+				for (int x = 0; x < w; ++x)
+				{
+					const int tx = uMin + x;
+					const int ty = vMin + y;
+					u16 px = 0;
+					if (bits == 0)
+					{
+						const int vx = (pageX + (tx >> 2)) & 1023;
+						const int vy = (pageY + ty) & 511;
+						const u16 word = s_vram.cpuPixels[vy * VRAM_WIDTH + vx];
+						const int entry = (word >> ((tx & 3) * 4)) & 15;
+						px = s_vram.cpuPixels[(clutY & 511) * VRAM_WIDTH + ((clutX + entry) & 1023)];
+					}
+					else if (bits == 1)
+					{
+						const int vx = (pageX + (tx >> 1)) & 1023;
+						const int vy = (pageY + ty) & 511;
+						const u16 word = s_vram.cpuPixels[vy * VRAM_WIDTH + vx];
+						const int entry = (word >> ((tx & 1) * 8)) & 255;
+						px = s_vram.cpuPixels[(clutY & 511) * VRAM_WIDTH + ((clutX + entry) & 1023)];
+					}
+					else
+					{
+						const int vx = (pageX + tx) & 1023;
+						const int vy = (pageY + ty) & 511;
+						px = s_vram.cpuPixels[vy * VRAM_WIDTH + vx];
+					}
+					u8 *dst = &rgba[((size_t)y * (size_t)w + (size_t)x) * 4];
+					dst[0] = (u8)((px & 31) << 3);
+					dst[1] = (u8)(((px >> 5) & 31) << 3);
+					dst[2] = (u8)(((px >> 10) & 31) << 3);
+					dst[3] = (px == 0) ? 0 : 255;
+				}
+			}
+
+			char fname[96], outPath[256];
+			nxm::formatTexName(fname, sizeof fname, tl->tpage, tl->clut, uMin, vMin, uMax, vMax);
+			snprintf(outPath, sizeof outPath, "%s/%s", dirPath, fname);
+			if (nxm::writeRgbaPng(outPath, w, h, rgba.data()))
+				++dumped;
+		}
+	}
+	NATIVE_RENDERER_LOG("Modern 3D: dumped %d textures to %s\n", dumped, dirPath);
+	return dumped;
 }
 
 void NativeRenderer_Shutdown(void)

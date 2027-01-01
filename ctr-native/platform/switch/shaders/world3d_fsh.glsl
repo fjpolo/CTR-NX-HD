@@ -8,6 +8,7 @@ layout(location = 4) flat in vec4 v_meta; // x: tpage, y: clut, z: flags, w: pad
 layout(location = 0) out vec4 fragColor;
 
 layout(binding = 0) uniform sampler2D s_vram;
+layout(binding = 1) uniform sampler2D s_hdAtlas;
 
 layout(std140, binding = 0) uniform World3DUbo
 {
@@ -89,11 +90,22 @@ void main()
 	vec3 albedo = v_color.rgb * 2.0;
 	if ((flags & 1) != 0)
 	{
-		float visible = 1.0;
-		vec4 tex = sampleBilinearPSX(v_uv, int(v_meta.x + 0.5), int(v_meta.y + 0.5), visible);
-		if (visible > 0.01)
+		if (v_meta.w > 0.5)
 		{
-			albedo *= tex.rgb;
+			vec4 hd = texture(s_hdAtlas, v_uv);
+			if (hd.a > 0.05)
+			{
+				albedo *= hd.rgb;
+			}
+		}
+		else
+		{
+			float visible = 1.0;
+			vec4 tex = sampleBilinearPSX(v_uv, int(v_meta.x + 0.5), int(v_meta.y + 0.5), visible);
+			if (visible > 0.01)
+			{
+				albedo *= tex.rgb;
+			}
 		}
 	}
 

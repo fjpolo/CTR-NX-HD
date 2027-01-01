@@ -68,7 +68,8 @@ add_custom_target(ctr_nx_shaders DEPENDS "${sh_gen}/nx_dk_shaders.h")
 add_library(ctr_nx_game OBJECT "${CTR_ROOT}/main.c")
 set_source_files_properties("${CTR_ROOT}/main.c" PROPERTIES LANGUAGE CXX)
 add_dependencies(ctr_nx_game ctr_nx_shaders)
-target_include_directories(ctr_nx_game PRIVATE "${CTR_NX_DIR}/shim" "${CTR_ROOT}/include" "${CTR_ROOT}" "${sh_gen}")
+target_include_directories(ctr_nx_game PRIVATE "${CTR_NX_DIR}/shim" "${CTR_ROOT}/include" "${CTR_ROOT}" "${sh_gen}"
+    "${DEVKITPRO}/portlibs/switch/include")
 target_compile_definitions(ctr_nx_game PRIVATE CTR_NATIVE CTR_INTERNAL CTR_NATIVE_LP64 CTR_60FPS
     CTR_NATIVE_VERSION="${CTR_NX_VERSION}-nx" CTR_NATIVE_BUILD_ID="ctr-nx" CTR_NX_ROOT="${CTR_NX_ROOT}" CTR_NX_ONLINE)
 target_compile_options(ctr_nx_game PRIVATE -x c++ ${ctr_nx_arch} -O2 -fpermissive -fno-strict-aliasing -fwrapv
@@ -81,9 +82,9 @@ add_library(ctr_nx_platform OBJECT
     nx_threads.cpp
     nx_display.cpp
     nx_disc.cpp nx_autotest.cpp
-    nx_menu.cpp nx_update.cpp nx_online.cpp)
+    nx_menu.cpp nx_update.cpp nx_online.cpp nx_modern_assets.cpp)
 add_dependencies(ctr_nx_platform ctr_nx_shaders)
-target_include_directories(ctr_nx_platform PRIVATE "${CTR_NX_DIR}" "${CTR_NX_DIR}/shim" "${CTR_NX_DIR}/imgui" "${sh_gen}"
+target_include_directories(ctr_nx_platform PRIVATE "${CTR_NX_DIR}" "${CTR_NX_DIR}/shim" "${CTR_NX_DIR}/imgui" "${CTR_ROOT}" "${sh_gen}"
     "${DEVKITPRO}/portlibs/switch/include")
 target_compile_definitions(ctr_nx_platform PRIVATE IMGUI_DISABLE_OBSOLETE_FUNCTIONS IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS)
 target_compile_definitions(ctr_nx_platform PRIVATE CTR_NX_ROOT="${CTR_NX_ROOT}" CTR_NX_VERSION="${CTR_NX_VERSION}"
@@ -99,7 +100,7 @@ target_compile_options(ctr_nx_imgui PRIVATE ${ctr_nx_arch} -O2 -w)
 # ------------------------------------------------------------------ ejecutable y NRO
 add_executable(ctr_nx $<TARGET_OBJECTS:ctr_nx_platform> $<TARGET_OBJECTS:ctr_nx_game> $<TARGET_OBJECTS:ctr_nx_imgui>)
 # El actualizador (nx_update.cpp): libcurl de devkitPro sobre el TLS de libnx (certificados del sistema), como REO-NX.
-target_link_libraries(ctr_nx PRIVATE deko3d "${DEVKITPRO}/portlibs/switch/lib/libcurl.a" "${DEVKITPRO}/portlibs/switch/lib/libz.a" nx m)
+target_link_libraries(ctr_nx PRIVATE deko3d "${DEVKITPRO}/portlibs/switch/lib/libcurl.a" "${DEVKITPRO}/portlibs/switch/lib/libpng16.a" "${DEVKITPRO}/portlibs/switch/lib/libz.a" nx m)
 target_link_options(ctr_nx PRIVATE -Wl,--gc-sections -Wl,--defsym=__executable_start=_start)
 set_target_properties(ctr_nx PROPERTIES OUTPUT_NAME ctr_nx SUFFIX ".elf")
 
