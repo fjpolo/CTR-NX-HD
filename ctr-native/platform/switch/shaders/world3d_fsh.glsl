@@ -133,11 +133,24 @@ void main()
 		}
 	}
 
+	bool isWater = (flags & 8) != 0;
+	bool isKart = (flags & 4) != 0;
 	vec3 N = normalize(v_normal);
 	if (!gl_FrontFacing) { N = -N; }
 	float dist = length(u_camPos.xyz - v_worldPos);
 	float detailFade = clamp(1.0 - dist / 4500.0, 0.0, 1.0);
-	if (detailFade > 0.01)
+	if (isWater)
+	{
+		float t = u_camPos.w;
+		vec2 wp1 = v_worldPos.xz * 0.022 + vec2(t * 0.45, t * 0.28);
+		vec2 wp2 = v_worldPos.xz * 0.037 - vec2(t * 0.31, t * 0.52);
+		float h0 = 0.5 * (microNoise(wp1) + microNoise(wp2));
+		float hx = 0.5 * (microNoise(wp1 + vec2(0.12, 0.0)) + microNoise(wp2 + vec2(0.12, 0.0))) - h0;
+		float hz = 0.5 * (microNoise(wp1 + vec2(0.0, 0.12)) + microNoise(wp2 + vec2(0.0, 0.12))) - h0;
+		N = normalize(N + vec3(hx, 0.0, hz) * 1.45);
+		albedo *= mix(vec3(0.85, 0.98, 1.12), vec3(1.08, 1.15, 1.20), h0);
+	}
+	else if (detailFade > 0.01)
 	{
 		vec2 dp = v_worldPos.xz * 0.055;
 		float n0 = microNoise(dp);
@@ -154,16 +167,20 @@ void main()
 	vec3 hemi = mix(vec3(0.28, 0.26, 0.34), vec3(0.75, 0.82, 0.92), N.y * 0.5 + 0.5);
 	float ndotl = max(dot(N, L), 0.0);
 	float wrapDiff = clamp(dot(N, L) * 0.55 + 0.45, 0.0, 1.0);
-	bool isWater = (flags & 8) != 0;
-	bool isKart = (flags & 4) != 0;
-	float shininess = isWater ? 64.0 : (isKart ? 36.0 : 18.0);
-	float specAmt = isWater ? 0.55 : (isKart ? 0.32 : 0.08);
+	float shininess = isWater ? 96.0 : (isKart ? 36.0 : 18.0);
+	float specAmt = isWater ? 0.95 : (isKart ? 0.32 : 0.08);
 	float spec = pow(max(dot(N, H), 0.0), shininess) * specAmt * step(0.0, ndotl);
 	float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * (isKart ? 0.28 : 0.10);
 
 	vec3 lit = albedo * (hemi * 0.48 + vec3(1.02, 0.98, 0.92) * wrapDiff * 0.65)
 	         + vec3(1.0, 0.97, 0.90) * spec
 	         + vec3(0.70, 0.85, 1.0) * rim;
+	if (isWater)
+	{
+		float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.5);
+		vec3 skyReflect = mix(vec3(0.32, 0.62, 0.88), max(u_fogColor.rgb, vec3(0.25, 0.45, 0.70)), 0.55);
+		lit = mix(lit, skyReflect + vec3(1.0, 0.97, 0.90) * spec, clamp(fresnel * 0.72, 0.0, 0.80));
+	}
 
 	// Atmospheric distance fog
 	float fogFactor = clamp((dist - u_sunDir.w) / max(u_fogColor.w - u_sunDir.w, 1.0), 0.0, 0.72);

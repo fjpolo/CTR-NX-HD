@@ -883,7 +883,7 @@ internal void NxModern3D_BuildLevelCache(struct Level *level)
 		if ((qb.quadFlags & QUADBLOCK_FLAG_TRIGGER) && !qb.ptr_texture_mid[0] && !qb.ptr_texture_low)
 			continue;
 
-		const bool isWater = (qb.quadFlags & QUADBLOCK_FLAG_SKIP_WATER_LIST) == 0 && (qb.terrain_type == 14 || qb.terrain_type == 15);
+		const bool isWater = (qb.terrain_type == TERRAIN_WATER) || ((qb.quadFlags & QUADBLOCK_FLAG_SKIP_WATER_LIST) == 0 && (qb.terrain_type == 14 || qb.terrain_type == 15));
 		for (int q = 0; q < 4; ++q)
 		{
 			const u32 rawTex = qb.ptr_texture_mid[q] ? (u32)CTR_PTR_TO_U32(qb.ptr_texture_mid[q])
@@ -1076,7 +1076,8 @@ extern "C" void NxModern3D_QueueLevel(struct PushBuffer *pb, struct Level *level
 	nxg.modern3dUbo.camPos[0] = float(pb->pos.x);
 	nxg.modern3dUbo.camPos[1] = float(pb->pos.y);
 	nxg.modern3dUbo.camPos[2] = float(pb->pos.z);
-	nxg.modern3dUbo.camPos[3] = 0.f;
+	const double tSec = double(SDL_GetPerformanceCounter()) / double(SDL_GetPerformanceFrequency());
+	nxg.modern3dUbo.camPos[3] = float(std::fmod(tSec, 1000.0));
 
 	nxg.modern3dUbo.sunDir[0] = 0.45f;
 	nxg.modern3dUbo.sunDir[1] = 0.82f;
