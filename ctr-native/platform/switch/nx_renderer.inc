@@ -731,6 +731,7 @@ struct HdAtlasRect
 internal std::unordered_map<uint64_t, HdAtlasRect> s_hdAtlasMap;
 internal int s_hdAtlasX = 0, s_hdAtlasY = 0, s_hdAtlasRowH = 0;
 internal std::vector<World3DVertex> s_instVerts;
+internal const struct PushBuffer *s_modern3dPb = nullptr;
 
 internal HdAtlasRect NxModern3D_GetOrLoadHdTex(const struct TextureLayout *tl)
 {
@@ -1112,17 +1113,156 @@ extern "C" void NxModern3D_QueueLevel(struct PushBuffer *pb, struct Level *level
 	nxg.modern3dUbo.fogColor[3] = 24000.f;
 
 	nxg.modern3dQueued = true;
+	s_modern3dPb = pb;
 	s_instVerts.clear();
 }
 
-extern "C" void NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext *ctx, const struct TextureLayout *tex)
+internal void NxModern3D_RefineInstances(std::vector<World3DVertex> &verts)
 {
-	if (!NxModern3D_IsActive() || !ctx || !ctx->idpp || !ctx->pb)
-		return;
-	if (s_instVerts.size() >= 65532)
+	if (verts.size() < 3)
 		return;
 
-	// Read 3 model-space vertices from GTE V0..V2 (already decoded & frame-interpolated)
+	struct PosKey
+	{
+		int32_t x, y, z;
+		bool operator==(const PosKey &o) const { return x == o.x && y == o.y && z == o.z; }
+	};
+	struct PosKeyHash
+	{
+		size_t operator()(const PosKey &k) const
+		{
+			const uint64_t h = (uint64_t)(uint32_t)k.x * 73856093ULL ^
+			                   (uint64_t)(uint32_t)k.y * 19349663ULL ^
+			                   (uint64_t)(uint32_t)k.z * 83492791ULL;
+			return (size_t)h;
+		}
+	};
+	struct AccumN { float x, y, z; };
+
+	const size_t triCount = verts.size() / 3;
+	std::unordered_map<PosKey, AccumN, PosKeyHash> normMap;
+	normMap.reserve(verts.size());
+
+	auto makeKey = [](const World3DVertex &v) -> PosKey {
+		return PosKey{(int32_t)std::lround(v.x * 0.5f), (int32_t)std::lround(v.y * 0.5f), (int32_t)std::lround(v.z * 0.5f)};
+	};
+
+	for (size_t t = 0; t < triCount; ++t)
+	{
+		const World3DVertex &v0 = verts[t * 3 + 0];
+		const World3DVertex &v1 = verts[t * 3 + 1];
+		const World3DVertex &v2 = verts[t * 3 + 2];
+		const float ex1 = v1.x - v0.x, ey1 = v1.y - v0.y, ez1 = v1.z - v0.z;
+		const float ex2 = v2.x - v0.x, ey2 = v2.y - v0.y, ez2 = v2.z - v0.z;
+		const float cx = ey1 * ez2 - ez1 * ey2;
+		const float cy = ez1 * ex2 - ex1 * ez2;
+		const float cz = ex1 * ey2 - ey1 * ex2;
+		const float area = std::sqrt(cx * cx + cy * cy + cz * cz);
+		if (area < 1e-4f)
+			continue;
+		for (int k = 0; k < 3; ++k)
+		{
+			const World3DVertex &vk = verts[t * 3 + k];
+			AccumN &an = normMap[makeKey(vk)];
+			an.x += cx;
+			an.y += cy;
+			an.z += cz;
+		}
+	}
+
+	auto makeMid = [](const World3DVertex &a, const World3DVertex &b) -> World3DVertex {
+		World3DVertex m = a;
+		const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+		const float edgeLen = std::sqrt(dx * dx + dy * dy + dz * dz);
+		float mx = 0.5f * (a.x + b.x);
+		float my = 0.5f * (a.y + b.y);
+		float mz = 0.5f * (a.z + b.z);
+		float nx = a.nx + b.nx, ny = a.ny + b.ny, nz = a.nz + b.nz;
+		const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+		if (nlen > 1e-4f)
+		{
+			nx /= nlen;
+			ny /= nlen;
+			nz /= nlen;
+			const float ndot = a.nx * b.nx + a.ny * b.ny + a.nz * b.nz;
+			if (ndot > 0.35f && edgeLen > 1e-2f)
+			{
+				const float d0 = dx * a.nx + dy * a.ny + dz * a.nz;
+				const float d1 = dx * b.nx + dy * b.ny + dz * b.nz;
+				float h = 0.20f * (d0 - d1);
+				const float maxH = 0.16f * edgeLen;
+				if (h > maxH) h = maxH;
+				if (h < -maxH) h = -maxH;
+				mx += h * nx;
+				my += h * ny;
+				mz += h * nz;
+			}
+		}
+		else
+		{
+			nx = a.nx;
+			ny = a.ny;
+			nz = a.nz;
+		}
+		m.x = mx; m.y = my; m.z = mz;
+		m.nx = nx; m.ny = ny; m.nz = nz;
+		m.r = (u8)((int(a.r) + int(b.r)) >> 1);
+		m.g = (u8)((int(a.g) + int(b.g)) >> 1);
+		m.b = (u8)((int(a.b) + int(b.b)) >> 1);
+		m.a = (u8)((int(a.a) + int(b.a)) >> 1);
+		m.u = 0.5f * (a.u + b.u);
+		m.v = 0.5f * (a.v + b.v);
+		return m;
+	};
+
+	std::vector<World3DVertex> out;
+	out.reserve(triCount * 12);
+	for (size_t t = 0; t < triCount; ++t)
+	{
+		World3DVertex v[3] = {verts[t * 3 + 0], verts[t * 3 + 1], verts[t * 3 + 2]};
+		for (int k = 0; k < 3; ++k)
+		{
+			auto it = normMap.find(makeKey(v[k]));
+			if (it != normMap.end())
+			{
+				const float sx = it->second.x, sy = it->second.y, sz = it->second.z;
+				const float slen = std::sqrt(sx * sx + sy * sy + sz * sz);
+				if (slen > 1e-4f)
+				{
+					const float nx = sx / slen, ny = sy / slen, nz = sz / slen;
+					const float dot = nx * v[k].nx + ny * v[k].ny + nz * v[k].nz;
+					if (dot > 0.35f)
+					{
+						v[k].nx = nx;
+						v[k].ny = ny;
+						v[k].nz = nz;
+					}
+				}
+			}
+		}
+
+		const World3DVertex m01 = makeMid(v[0], v[1]);
+		const World3DVertex m12 = makeMid(v[1], v[2]);
+		const World3DVertex m20 = makeMid(v[2], v[0]);
+
+		out.push_back(v[0]); out.push_back(m01); out.push_back(m20);
+		out.push_back(m01); out.push_back(v[1]); out.push_back(m12);
+		out.push_back(m20); out.push_back(m12); out.push_back(v[2]);
+		out.push_back(m01); out.push_back(m12); out.push_back(m20);
+	}
+	verts.swap(out);
+}
+
+extern "C" int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext *ctx, const struct TextureLayout *tex)
+{
+	if (!nxg.modern3dQueued || !NxModern3D_IsActive() || !ctx || !ctx->idpp || !ctx->pb || !ctx->inst || !ctx->mh)
+		return 0;
+	if (ctx->pb != s_modern3dPb || (ctx->idpp->instFlags & 0x80) != 0)
+		return 0;
+	if (s_instVerts.size() >= 65532)
+		return 1;
+
+	// Read 3 model-space vertices from GTE V0..V2 (already decoded, frame-interpolated, and shifted << 2)
 	const u32 v0xy = MFC2(0), v0z = MFC2(1);
 	const u32 v1xy = MFC2(2), v1z = MFC2(3);
 	const u32 v2xy = MFC2(4), v2z = MFC2(5);
@@ -1132,18 +1272,23 @@ extern "C" void NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContex
 		{(s16)(v2xy & 0xffffu), (s16)(v2xy >> 16), (s16)(v2z & 0xffffu)},
 	};
 
-	// Transform model -> camera space via idpp->mvp, then camera -> world space via pb->matrix_Camera
-	const MATRIX &M = ctx->idpp->mvp;
-	const MATRIX &C = ctx->pb->matrix_Camera;
+	// Transform model -> world space directly via mh->scale, inst->scale, and inst->matrix
+	const MATRIX &M = ctx->inst->matrix;
+	const float msx = float(ctx->mh->scale.x) / 4096.f;
+	const float msy = float(ctx->mh->scale.y) / 4096.f;
+	const float msz = float((u16)ctx->mh->scale.z) / 4096.f;
+	const float isx = float(ctx->inst->scale.x) / 4096.f;
+	const float isy = float(ctx->inst->scale.y) / 4096.f;
+	const float isz = float(ctx->inst->scale.z) / 4096.f;
 	float wp[3][3];
 	for (int i = 0; i < 3; ++i)
 	{
-		const float xc = (float(M.m[0][0]) * mv[i][0] + float(M.m[0][1]) * mv[i][1] + float(M.m[0][2]) * mv[i][2]) / 4096.f + float(M.t[0]);
-		const float yc = ((float(M.m[1][0]) * mv[i][0] + float(M.m[1][1]) * mv[i][1] + float(M.m[1][2]) * mv[i][2]) / 4096.f + float(M.t[1])) * (1536.f / 864.f);
-		const float zc = (float(M.m[2][0]) * mv[i][0] + float(M.m[2][1]) * mv[i][1] + float(M.m[2][2]) * mv[i][2]) / 4096.f + float(M.t[2]);
-		wp[i][0] = (float(C.m[0][0]) * xc + float(C.m[0][1]) * yc + float(C.m[0][2]) * zc) / 4096.f + float(C.t[0]);
-		wp[i][1] = (float(C.m[1][0]) * xc + float(C.m[1][1]) * yc + float(C.m[1][2]) * zc) / 4096.f + float(C.t[1]);
-		wp[i][2] = (float(C.m[2][0]) * xc + float(C.m[2][1]) * yc + float(C.m[2][2]) * zc) / 4096.f + float(C.t[2]);
+		const float lx = (float(mv[i][0]) * 0.25f) * msx * isx;
+		const float ly = (float(mv[i][1]) * 0.25f) * msy * isy;
+		const float lz = (float(mv[i][2]) * 0.25f) * msz * isz;
+		wp[i][0] = (float(M.m[0][0]) * lx + float(M.m[0][1]) * ly + float(M.m[0][2]) * lz) / 4096.f + float(M.t[0]);
+		wp[i][1] = (float(M.m[1][0]) * lx + float(M.m[1][1]) * ly + float(M.m[1][2]) * lz) / 4096.f + float(M.t[1]);
+		wp[i][2] = (float(M.m[2][0]) * lx + float(M.m[2][1]) * ly + float(M.m[2][2]) * lz) / 4096.f + float(M.t[2]);
 	}
 
 	float nx = (wp[1][1] - wp[0][1]) * (wp[2][2] - wp[0][2]) - (wp[1][2] - wp[0][2]) * (wp[2][1] - wp[0][1]);
@@ -1194,6 +1339,7 @@ extern "C" void NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContex
 		wv.flags = (tex ? 1u : 0u) | 4u; // isKart/Instance specular + rim
 		s_instVerts.push_back(wv);
 	}
+	return 1;
 }
 
 extern "C" void NxModern3D_DrawLevel(void)
@@ -1261,6 +1407,7 @@ extern "C" void NxModern3D_DrawLevel(void)
 
 	if (!s_instVerts.empty())
 	{
+		NxModern3D_RefineInstances(s_instVerts);
 		const u32 instBytes = (u32)(s_instVerts.size() * sizeof(World3DVertex));
 		const u32 instAligned = alignUp(instBytes, DK_MEMBLOCK_ALIGNMENT);
 		if (!nxg.instVtxMem || nxg.instVtxMem.getSize() < instAligned)

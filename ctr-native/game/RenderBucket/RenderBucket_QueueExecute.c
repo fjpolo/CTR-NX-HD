@@ -1,4 +1,11 @@
 #include <common.h>
+
+#ifdef __SWITCH__
+#ifdef __cplusplus
+extern "C"
+#endif
+int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext *ctx, const struct TextureLayout *tex);
+#endif
 #include <ctr_gte_transfer.h>
 
 #include "RenderBucket_ProjectedBounds.h"
@@ -2642,6 +2649,10 @@ static int RenderBucket_RunContextWriter(struct RenderBucketDrawContext *ctx, u3
 static int RenderBucket_DrawInstPrim_NormalAtRange(struct RenderBucketDrawContext *ctx, u32 command, struct TextureLayout *tex, int activeRange, int depthMac0)
 {
 	RenderBucket_StoreWriterInputs(ctx, tex, activeRange, depthMac0);
+#ifdef __SWITCH__
+	if (NxModern3D_SubmitInstanceTri(ctx, tex))
+		return 0;
+#endif
 #ifdef CTR_NATIVE
 	(void)command;
 	return RenderBucket_DrawInstPrim_NormalAtOTEntry(ctx, tex, RenderBucket_GetNormalOTEntry(activeRange, depthMac0));
@@ -2795,6 +2806,10 @@ static int RenderBucket_DrawInstPrim_DepthFadeAtRange(struct RenderBucketDrawCon
 #endif
 
 	RenderBucket_StoreWriterInputs(ctx, tex, activeRange, depthMac0);
+#ifdef __SWITCH__
+	if (NxModern3D_SubmitInstanceTri(ctx, tex))
+		return 0;
+#endif
 #ifdef CTR_NATIVE
 	(void)command;
 	// NOTE(aalhendi): Keep native host-safe for missing texture/OT resources,
@@ -2816,6 +2831,10 @@ static int RenderBucket_DrawInstPrim_ClampDepthAtRange(struct RenderBucketDrawCo
                                                        int depthMac0)
 {
 	RenderBucket_StoreWriterInputs(ctx, tex, activeRange, depthMac0);
+#ifdef __SWITCH__
+	if (NxModern3D_SubmitInstanceTri(ctx, tex))
+		return 0;
+#endif
 #ifdef CTR_NATIVE
 	(void)command;
 	return RenderBucket_DrawInstPrim_NormalAtOTEntry(ctx, tex, RenderBucket_GetClampedOTEntry(ctx, activeRange, depthMac0));
