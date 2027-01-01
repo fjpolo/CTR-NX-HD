@@ -867,6 +867,28 @@ internal void NxModern3D_BuildLevelCache(struct Level *level)
 	const struct QuadBlock *qbs = (const struct QuadBlock *)CTR_PTR_TO_HOST(mesh->ptrQuadBlockArray);
 	const struct LevVertex *verts = (const struct LevVertex *)CTR_PTR_TO_HOST(mesh->ptrVertexArray);
 
+	std::vector<u8> qbRenderable((size_t)mesh->numQuadBlock, 1);
+	if (mesh->bspRoot && mesh->numBspNodes > 0)
+	{
+		std::fill(qbRenderable.begin(), qbRenderable.end(), 0);
+		const struct BSP *bsps = (const struct BSP *)CTR_PTR_TO_HOST(mesh->bspRoot);
+		for (int bi = 0; bi < mesh->numBspNodes; ++bi)
+		{
+			const struct BSP &bn = bsps[bi];
+			if ((bn.flag & BSP_NODE_FLAG_LEAF) != 0 && bn.data.leaf.ptrQuadBlockArray && bn.data.leaf.numQuads > 0)
+			{
+				const struct QuadBlock *leafQbs = (const struct QuadBlock *)CTR_PTR_TO_HOST(bn.data.leaf.ptrQuadBlockArray);
+				const ptrdiff_t baseIdx = leafQbs - qbs;
+				for (int k = 0; k < bn.data.leaf.numQuads; ++k)
+				{
+					const ptrdiff_t qi = baseIdx + k;
+					if (qi >= 0 && qi < mesh->numQuadBlock)
+						qbRenderable[(size_t)qi] = 1;
+				}
+			}
+		}
+	}
+
 	out.reserve((size_t)mesh->numQuadBlock * 24u);
 
 	static const int kQuadIdx[4][4] = {
@@ -879,12 +901,18 @@ internal void NxModern3D_BuildLevelCache(struct Level *level)
 
 	for (int qi = 0; qi < mesh->numQuadBlock; ++qi)
 	{
+		if (!qbRenderable[(size_t)qi])
+			continue;
 		const struct QuadBlock &qb = qbs[qi];
 		// Skip invisible trigger/kill-plane/collision-only blocks
 		if ((qb.quadFlags & (QUADBLOCK_FLAG_TRIGGER | QUADBLOCK_FLAG_KILL_PLANE)) != 0)
 			continue;
+		// Skip editor-only bright-red invisible boundary walls
+		const struct LevVertex &v0 = verts[qb.index[0]];
+		if (v0.color_hi[0] >= 220 && v0.color_hi[1] <= 15 && v0.color_hi[2] <= 15)
+			continue;
 
-		const bool isWater = (qb.terrain_type == TERRAIN_WATER) || ((qb.quadFlags & QUADBLOCK_FLAG_SKIP_WATER_LIST) == 0);
+		const bool isWater = (qb.terrain_type == TERRAIN_WATER);
 		for (int q = 0; q < 4; ++q)
 		{
 			const u32 rawTex = qb.ptr_texture_mid[q] ? (u32)CTR_PTR_TO_U32(qb.ptr_texture_mid[q])
