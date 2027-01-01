@@ -1364,7 +1364,7 @@ extern "C" int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext
 
 		emitObj(*ext);
 		const char *mname = (ctx->inst->model && ctx->inst->model->name[0]) ? ctx->inst->model->name : ctx->mh->name;
-		if (s_kartModel.valid && mname &&
+		if (s_kartModel.valid && mname && !std::strstr(mname, "dance") && !std::strstr(mname, "select") &&
 		    (std::strncmp(mname, "crash", 5) == 0 || std::strncmp(mname, "coco", 4) == 0 ||
 		     std::strncmp(mname, "cortex", 6) == 0 || std::strncmp(mname, "tiny", 4) == 0 ||
 		     std::strncmp(mname, "dingo", 5) == 0 || std::strncmp(mname, "polar", 5) == 0 ||
