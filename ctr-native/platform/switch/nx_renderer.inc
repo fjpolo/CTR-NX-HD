@@ -745,6 +745,8 @@ struct ModernObjModel
 };
 internal std::unordered_map<std::string, ModernObjModel> s_modelCache;
 internal ModernObjModel s_kartModel;
+internal ModernObjModel s_wheelModel;
+internal std::unordered_map<const void *, float> s_wheelSpin;
 internal bool s_kartChecked = false;
 internal bool s_modern3dInLevel = false;
 
@@ -1309,6 +1311,12 @@ extern "C" int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext
 				s_kartModel.tex = NxModern3D_LoadPngIntoAtlas(CTR_NX_ROOT "/modern/models/kart.png");
 				s_kartModel.valid = true;
 				NATIVE_RENDERER_LOG("Modern 3D: loaded shared kart.obj (%zu verts, tex=%d)\n", s_kartModel.verts.size(), s_kartModel.tex.valid ? 1 : 0);
+				if (nxm::loadObjMesh(CTR_NX_ROOT "/modern/models/kart_wheel.obj", s_wheelModel.verts) && !s_wheelModel.verts.empty())
+				{
+					s_wheelModel.tex = s_kartModel.tex;
+					s_wheelModel.valid = true;
+					NATIVE_RENDERER_LOG("Modern 3D: loaded kart_wheel.obj (%zu verts)\n", s_wheelModel.verts.size());
+				}
 			}
 		}
 
@@ -1363,6 +1371,63 @@ extern "C" int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext
 		     std::strncmp(mname, "pura", 4) == 0 || std::strncmp(mname, "ngin", 4) == 0))
 		{
 			emitObj(s_kartModel);
+			if (s_wheelModel.valid)
+			{
+				float steer = 0.f;
+				float &spin = s_wheelSpin[ctx->inst];
+				if (ctx->inst->thread && ctx->inst->thread->object &&
+				    (ctx->inst->thread->modelIndex == DYNAMIC_PLAYER || ctx->inst->thread->modelIndex == DYNAMIC_ROBOT_CAR || ctx->inst->thread->modelIndex == DYNAMIC_GHOST))
+				{
+					const struct Driver *drv = (const struct Driver *)ctx->inst->thread->object;
+					steer = float(drv->wheelRotation) * (0.42f / 64.f);
+					spin += float(drv->speedApprox) * 0.00018f;
+				}
+				const struct { float ax, ay, az, mx, st; } wheels[4] = {
+					{ 35.86f, 22.56f,  36.62f,  1.f, steer},
+					{-35.87f, 22.56f,  36.62f, -1.f, steer},
+					{ 34.02f, 23.17f, -15.85f,  1.f, 0.f},
+					{-34.03f, 23.17f, -15.85f, -1.f, 0.f},
+				};
+				const float cs = std::cos(spin), ss = std::sin(spin);
+				for (int wi = 0; wi < 4; ++wi)
+				{
+					const float cy = std::cos(wheels[wi].st), sy = std::sin(wheels[wi].st);
+					const float mx = wheels[wi].mx;
+					for (const auto &ov : s_wheelModel.verts)
+					{
+						const float rx = ov.x * mx;
+						const float ry = ov.y * cs - ov.z * ss;
+						const float rz = ov.y * ss + ov.z * cs;
+						const float sx = rx * cy + rz * sy + wheels[wi].ax;
+						const float syy = ry + wheels[wi].ay;
+						const float sz = -rx * sy + rz * cy + wheels[wi].az;
+						const float lx = sx * isx, ly = syy * isy, lz = sz * isz;
+						World3DVertex wv{};
+						wv.x = m00 * lx + m01 * ly + m02 * lz + tx;
+						wv.y = m10 * lx + m11 * ly + m12 * lz + ty;
+						wv.z = m20 * lx + m21 * ly + m22 * lz + tz;
+						const float rnx = ov.nx * mx;
+						const float rny = ov.ny * cs - ov.nz * ss;
+						const float rnz = ov.ny * ss + ov.nz * cs;
+						const float lnx = rnx * cy + rnz * sy;
+						const float lnz = -rnx * sy + rnz * cy;
+						float nx = m00 * lnx + m01 * rny + m02 * lnz;
+						float ny = m10 * lnx + m11 * rny + m12 * lnz;
+						float nz = m20 * lnx + m21 * rny + m22 * lnz;
+						const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+						if (nl > 1e-4f) { nx /= nl; ny /= nl; nz /= nl; }
+						wv.nx = nx; wv.ny = ny; wv.nz = nz;
+						wv.r = 128; wv.g = 128; wv.b = 128; wv.a = 255;
+						const float fu = ov.u - std::floor(ov.u);
+						const float fv = ov.v - std::floor(ov.v);
+						wv.u = s_wheelModel.tex.u0 + fu * (s_wheelModel.tex.u1 - s_wheelModel.tex.u0);
+						wv.v = s_wheelModel.tex.v0 + fv * (s_wheelModel.tex.v1 - s_wheelModel.tex.v0);
+						wv.pad = 1;
+						wv.flags = 1u | 4u;
+						s_objVerts.push_back(wv);
+					}
+				}
+			}
 		}
 		return 1;
 	}
