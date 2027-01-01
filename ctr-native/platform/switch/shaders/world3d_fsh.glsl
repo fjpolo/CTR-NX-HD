@@ -56,7 +56,7 @@ vec2 samplePSX(ivec2 t, int pageX, int pageY, int clutX, int clutY, int bits)
 	return VRAMAt(ivec2(pageX + t.x, pageY + t.y));
 }
 
-vec4 sampleBilinearPSX(vec2 uv, int tpage, int clut, out float visible)
+vec4 sampleSharpPSX(vec2 uv, int tpage, int clut, out float visible)
 {
 	int bits = (tpage >> 7) & 3;
 	int pageX = (tpage & 15) * 64;
@@ -64,8 +64,13 @@ vec4 sampleBilinearPSX(vec2 uv, int tpage, int clut, out float visible)
 	int clutX = (clut & 63) * 16;
 	int clutY = (clut >> 6) & 511;
 
-	vec2 f = fract(uv);
-	ivec2 p = ivec2(floor(uv));
+	// Edge-aware sharp-bilinear: keeps texel transitions crisp at close range without muddy blur
+	vec2 px = uv - 0.5;
+	vec2 fw = max(fwidth(px), vec2(0.02));
+	vec2 f = clamp(fract(px) / min(fw, vec2(0.45)), 0.0, 1.0);
+	f = f * f * (3.0 - 2.0 * f);
+
+	ivec2 p = ivec2(floor(px));
 	vec2 c11 = samplePSX(p, pageX, pageY, clutX, clutY, bits);
 	vec2 c21 = samplePSX(p + ivec2(1, 0), pageX, pageY, clutX, clutY, bits);
 	vec2 c12 = samplePSX(p + ivec2(0, 1), pageX, pageY, clutX, clutY, bits);
@@ -82,6 +87,25 @@ vec4 sampleBilinearPSX(vec2 uv, int tpage, int clut, out float visible)
 	vec4 t12 = lut(c12);
 	vec4 t22 = lut(c22);
 	return mix(mix(t11, t21, f.x), mix(t12, t22, f.x), f.y);
+}
+
+float hash21(vec2 p)
+{
+	p = fract(p * vec2(123.34, 456.21));
+	p += dot(p, p + 45.32);
+	return fract(p.x * p.y);
+}
+
+float microNoise(vec2 p)
+{
+	vec2 i = floor(p);
+	vec2 f = fract(p);
+	f = f * f * (3.0 - 2.0 * f);
+	float a = hash21(i);
+	float b = hash21(i + vec2(1.0, 0.0));
+	float c = hash21(i + vec2(0.0, 1.0));
+	float d = hash21(i + vec2(1.0, 1.0));
+	return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
 void main()
@@ -101,7 +125,7 @@ void main()
 		else
 		{
 			float visible = 1.0;
-			vec4 tex = sampleBilinearPSX(v_uv, int(v_meta.x + 0.5), int(v_meta.y + 0.5), visible);
+			vec4 tex = sampleSharpPSX(v_uv, int(v_meta.x + 0.5), int(v_meta.y + 0.5), visible);
 			if (visible > 0.01)
 			{
 				albedo *= tex.rgb;
@@ -111,6 +135,17 @@ void main()
 
 	vec3 N = normalize(v_normal);
 	if (!gl_FrontFacing) { N = -N; }
+	float dist = length(u_camPos.xyz - v_worldPos);
+	float detailFade = clamp(1.0 - dist / 4500.0, 0.0, 1.0);
+	if (detailFade > 0.01)
+	{
+		vec2 dp = v_worldPos.xz * 0.055;
+		float n0 = microNoise(dp);
+		float nx = microNoise(dp + vec2(0.15, 0.0)) - n0;
+		float nz = microNoise(dp + vec2(0.0, 0.15)) - n0;
+		albedo *= 1.0 + (n0 - 0.5) * 0.16 * detailFade;
+		N = normalize(N + vec3(nx, 0.0, nz) * (0.45 * detailFade));
+	}
 	vec3 V = normalize(u_camPos.xyz - v_worldPos);
 	vec3 L = normalize(u_sunDir.xyz);
 	vec3 H = normalize(L + V);
@@ -131,7 +166,6 @@ void main()
 	         + vec3(0.70, 0.85, 1.0) * rim;
 
 	// Atmospheric distance fog
-	float dist = length(u_camPos.xyz - v_worldPos);
 	float fogFactor = clamp((dist - u_sunDir.w) / max(u_fogColor.w - u_sunDir.w, 1.0), 0.0, 0.72);
 	vec3 finalRgb = mix(lit, u_fogColor.rgb, fogFactor);
 
