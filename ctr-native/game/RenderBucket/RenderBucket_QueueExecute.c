@@ -2853,6 +2853,10 @@ static int RenderBucket_DrawInstPrim_ClampDepth(struct RenderBucketDrawContext *
 static int RenderBucket_DrawInstPrim_LitTextureAtRange(struct RenderBucketDrawContext *ctx, u32 command, struct TextureLayout *tex, int activeRange,
                                                        int depthMac0)
 {
+#ifdef __SWITCH__
+	if (NxModern3D_SubmitInstanceTri(ctx, tex))
+		return 0;
+#endif
 	u32 *otEntry;
 	int signedTest;
 	u32 sourceColor;
@@ -2984,6 +2988,10 @@ static int RenderBucket_DrawInstPrim_LitTexture(struct RenderBucketDrawContext *
 
 static int RenderBucket_DrawInstPrim_GhostAtRange(struct RenderBucketDrawContext *ctx, u32 command, struct TextureLayout *tex, int activeRange, int depthMac0)
 {
+#ifdef __SWITCH__
+	if (NxModern3D_SubmitInstanceTri(ctx, tex))
+		return 0;
+#endif
 	u32 *otEntry;
 	int alpha = ctx->idpp->alphaScale;
 	struct RenderBucketGhostMaskPacket *mask;

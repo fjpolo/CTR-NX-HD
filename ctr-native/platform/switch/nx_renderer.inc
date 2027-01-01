@@ -1382,9 +1382,12 @@ extern "C" int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext
 
 	// Transform model -> world space directly via mh->scale, inst->scale, and inst->matrix
 	const MATRIX &M = ctx->inst->matrix;
-	const float msx = float(ctx->mh->scale.x) / 4096.f;
-	const float msy = float(ctx->mh->scale.y) / 4096.f;
-	const float msz = float((u16)ctx->mh->scale.z) / 4096.f;
+	float turboScale = 1.0f;
+	if (ctx->mh->name[0] && (strstr(ctx->mh->name, "turbo") || strstr(ctx->mh->name, "fire") || strstr(ctx->mh->name, "exhaust")))
+		turboScale = 0.55f;
+	const float msx = (float(ctx->mh->scale.x) / 4096.f) * turboScale;
+	const float msy = (float(ctx->mh->scale.y) / 4096.f) * turboScale;
+	const float msz = (float((u16)ctx->mh->scale.z) / 4096.f) * turboScale;
 	const float isx = float(ctx->inst->scale.x) / 4096.f;
 	const float isy = float(ctx->inst->scale.y) / 4096.f;
 	const float isz = float(ctx->inst->scale.z) / 4096.f;

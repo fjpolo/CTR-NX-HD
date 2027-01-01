@@ -147,9 +147,7 @@ void main()
 		float h0 = 0.5 * (microNoise(wp1) + microNoise(wp2));
 		float hx = 0.5 * (microNoise(wp1 + vec2(0.14, 0.0)) + microNoise(wp2 + vec2(0.14, 0.0))) - h0;
 		float hz = 0.5 * (microNoise(wp1 + vec2(0.0, 0.14)) + microNoise(wp2 + vec2(0.0, 0.14))) - h0;
-		N = normalize(N + vec3(hx, 0.0, hz) * 1.85);
-		vec3 waterTint = mix(vec3(0.05, 0.34, 0.56), vec3(0.16, 0.58, 0.78), h0);
-		albedo = mix(albedo, waterTint, 0.72);
+		N = normalize(N + vec3(hx, 0.0, hz) * 1.15);
 	}
 	else if (!isKart && detailFade > 0.01)
 	{

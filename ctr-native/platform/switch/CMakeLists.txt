@@ -105,7 +105,7 @@ target_link_options(ctr_nx PRIVATE -Wl,--gc-sections -Wl,--defsym=__executable_s
 set_target_properties(ctr_nx PROPERTIES OUTPUT_NAME ctr_nx SUFFIX ".elf")
 
 set(ctr_nx_icon "${CTR_NX_DIR}/icon.jpg")
-nx_generate_nacp(ctr_nx.nacp NAME "Crash Team Racing" AUTHOR "Unknown" VERSION "${CTR_NX_VERSION}")
+nx_generate_nacp(ctr_nx.nacp NAME "CTR-NX-HD" AUTHOR "Unknown" VERSION "${CTR_NX_VERSION}")
 if(EXISTS "${ctr_nx_icon}")
     nx_create_nro(ctr_nx NACP ctr_nx.nacp ICON "${ctr_nx_icon}" OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ctr-nx.nro")
 else()

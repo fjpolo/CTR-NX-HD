@@ -1,15 +1,23 @@
-# Nunca datos del juego
+# Never commit game data or copyrighted assets
 *.bin
 *.cue
 *.iso
 *.img
 *.xa
 *.str
+*.glb
+*.fbx
+*.blend
+*.obj
 BIGFILE*
 assets/
 memcards/
-# Compilaciones y registros
+modern/
+
+# Build outputs, logs, and OS files
 *.elf
 *.sym
+*.nro
 build*/
 *.log
+.DS_Store
