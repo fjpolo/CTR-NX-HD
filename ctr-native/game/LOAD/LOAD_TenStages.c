@@ -430,6 +430,9 @@ int LOAD_TenStages(struct GameTracker *unusedGameTracker, int loadingStage, stru
 		driverModelExtras[0].fileBase = NULL;
 		driverModelExtras[1].fileBase = NULL;
 		driverModelExtras[2].fileBase = NULL;
+		driverModelExtras[0].model = NULL;
+		driverModelExtras[1].model = NULL;
+		driverModelExtras[2].model = NULL;
 
 		// Needed, or else Post-Boss Outro will break character animations.
 		ptrMPK = 0;

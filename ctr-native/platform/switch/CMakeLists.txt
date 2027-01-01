@@ -44,9 +44,12 @@ ctr_nx_shader(quad_vsh vert "${sh_src}/quad_vsh.glsl")
 ctr_nx_shader(blit_fsh frag "${sh_src}/blit_fsh.glsl")
 ctr_nx_shader(ui_vsh vert "${sh_src}/ui_vsh.glsl")
 ctr_nx_shader(ui_fsh frag "${sh_src}/ui_fsh.glsl")
-list(APPEND sh_modules "${sh_gen}/psx_vsh.dksh" "${sh_gen}/quad_vsh.dksh" "${sh_gen}/blit_fsh.dksh" "${sh_gen}/ui_vsh.dksh" "${sh_gen}/ui_fsh.dksh")
+ctr_nx_shader(world3d_vsh vert "${sh_src}/world3d_vsh.glsl")
+ctr_nx_shader(world3d_fsh frag "${sh_src}/world3d_fsh.glsl")
+list(APPEND sh_modules "${sh_gen}/psx_vsh.dksh" "${sh_gen}/quad_vsh.dksh" "${sh_gen}/blit_fsh.dksh" "${sh_gen}/ui_vsh.dksh" "${sh_gen}/ui_fsh.dksh" "${sh_gen}/world3d_vsh.dksh" "${sh_gen}/world3d_fsh.dksh")
 list(APPEND sh_embed "kPsxVsh=${sh_gen}/psx_vsh.dksh" "kQuadVsh=${sh_gen}/quad_vsh.dksh" "kBlitFsh=${sh_gen}/blit_fsh.dksh"
-     "kUiVsh=${sh_gen}/ui_vsh.dksh" "kUiFsh=${sh_gen}/ui_fsh.dksh")
+     "kUiVsh=${sh_gen}/ui_vsh.dksh" "kUiFsh=${sh_gen}/ui_fsh.dksh"
+     "kWorld3dVsh=${sh_gen}/world3d_vsh.dksh" "kWorld3dFsh=${sh_gen}/world3d_fsh.dksh")
 foreach(bits 4 8 16 32)
     add_custom_command(OUTPUT "${sh_gen}/psx_fsh${bits}.dksh"
         COMMAND ${CMAKE_COMMAND} -DSRC=${sh_src}/psx_fsh.glsl -DOUT=${sh_gen}/psx_fsh${bits}.glsl -DBITS=${bits}

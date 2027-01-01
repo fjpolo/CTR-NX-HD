@@ -25,6 +25,7 @@ const mat4 c_dither = mat4(
 
 vec4 dither(vec4 color)
 {
+	if ((flags.x & 2) != 0) { return color; }
 	ivec2 dc = ivec2(mod(floor(v_ditherCoord), 4.0));
 	color.xyz += vec3(c_dither[dc.x][dc.y] * v_texcoord.w);
 	return color;
@@ -156,7 +157,7 @@ vec4 nearestTextureSample(vec2 P)
 
 void main()
 {
-	vec4 color = (flags.x > 0) ? bilinearTextureSample(v_texcoord.xy) : nearestTextureSample(v_texcoord.xy);
+	vec4 color = ((flags.x & 1) != 0) ? bilinearTextureSample(v_texcoord.xy) : nearestTextureSample(v_texcoord.xy);
 	fragColor = dither(color * v_color);
 	fragColor.a = (flags.z != 0 || (flags.w != 0 && sampledStp >= 0.5)) ? 1.0 : 0.0;
 }

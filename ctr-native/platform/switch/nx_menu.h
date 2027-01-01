@@ -18,6 +18,8 @@ struct NxSettings
 	int volume;       // 0..100
 	int checkUpdates; // 1: buscar una versión nueva del port al arrancar (nx_update)
 	int fpsTarget;    // 60 o 30 imágenes por segundo (la lógica del juego va siempre a 60: con 30 se presenta 1 de cada 2)
+	int dither;       // 1: tramado PS1 4x4, 0: desactivado (degradados limpios de 24 bits)
+	int modern3d;     // 1: motor 3D moderno (Z-buffer, iluminación 3D, 16:9 real), 0: PS1 clásico
 };
 
 struct NxSettings *nxSettings(void);

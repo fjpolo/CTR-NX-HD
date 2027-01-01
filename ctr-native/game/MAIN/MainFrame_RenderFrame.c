@@ -1,5 +1,18 @@
 #include <common.h>
 
+#ifdef __SWITCH__
+#ifdef __cplusplus
+extern "C" {
+#endif
+int NxModern3D_IsActive(void);
+int NxModern3D_HasQueued(void);
+void NxModern3D_QueueLevel(struct PushBuffer *pb, struct Level *level);
+void NxModern3D_DrawLevel(void);
+#ifdef __cplusplus
+}
+#endif
+#endif
+
 s16 lngIndex_unused_multiplayerDirections[6] CTR_PSX_MATCH_SECTION(".data.lngIndex_unused_multiplayerDirections") = {0x25, 0x26, 0x27, 0x28, 0x29, 0x2A};
 s16 lngIndex_gamepadUnplugged[6] CTR_PSX_MATCH_SECTION(".data.lngIndex_gamepadUnplugged") = {0x1F, 0x20, 0x21, 0x22, 0x23, 0x24};
 
@@ -716,6 +729,13 @@ static __inline__ void RenderAllLevelGeometry(struct GameTracker *gGT, struct Le
 		gGT->bspLeafsDrawn = RenderLists_Init1P2P(ptr_mesh_info->bspRoot, gGT->visMem1->visLeafList[0], pushBuffer, (u32)CTR_PTR_TO_U32(&gGT->LevRenderLists[0]),
 		                                          gGT->visMem1->bspList[0], gGT->numPlyrCurrGame);
 
+#ifdef __SWITCH__
+		if (NxModern3D_IsActive())
+		{
+			NxModern3D_QueueLevel(pushBuffer, level1);
+		}
+		else
+#endif
 		// 226-229
 		DrawLevelOvr1P(&gGT->LevRenderLists[0], pushBuffer, (struct BSP *)level1->ptr_mesh_info, &gGT->backBuffer->primMem, gGT->visMem1->visFaceList[0],
 		               level1->ptr_tex_waterEnvMap); // waterEnvMap?
@@ -1034,6 +1054,18 @@ static __inline__ void RenderSubmit(struct GameTracker *gGT)
 
 	ot = &gGT->pushBuffer[0].ptrOT[0x3ff];
 
+#ifdef __SWITCH__
+	if (NxModern3D_HasQueued())
+	{
+		u32 saved3fe = gGT->pushBuffer[0].ptrOT[0x3fe];
+		gGT->pushBuffer[0].ptrOT[0x3fe] = 0x00ffffffu;
+		DrawOTag(ot);
+		NxModern3D_DrawLevel();
+		gGT->pushBuffer[0].ptrOT[0x3fe] = saved3fe;
+		DrawOTag(&gGT->pushBuffer[0].ptrOT[0x3fe]);
+	}
+	else
+#endif
 	DrawOTag(ot);
 
 	gGT->frameTimer_notPaused = gGT->frameTimer_VsyncCallback;

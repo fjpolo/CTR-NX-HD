@@ -67,7 +67,27 @@ void main()
 	}
 	else if (mode.x == 2)
 	{
-		fragColor = vec4(texture(s_src, uvRect.xy + uv * uvRect.zw).rgb, 1.0);
+		vec2 tc = uvRect.xy + uv * uvRect.zw;
+		vec3 col = texture(s_src, tc).rgb;
+		if (mode.z == 2)
+		{
+			// Enhanced: subtle unsharp + vibrance boost
+			vec2 px = 1.0 / vec2(textureSize(s_src, 0));
+			vec3 blur = (texture(s_src, tc + vec2(px.x, 0.0)).rgb +
+			             texture(s_src, tc - vec2(px.x, 0.0)).rgb +
+			             texture(s_src, tc + vec2(0.0, px.y)).rgb +
+			             texture(s_src, tc - vec2(0.0, px.y)).rgb) * 0.25;
+			col = clamp(col + (col - blur) * 0.22, 0.0, 1.0);
+			float luma = dot(col, vec3(0.299, 0.587, 0.114));
+			col = clamp(mix(vec3(luma), col, 1.12), 0.0, 1.0);
+		}
+		else if (mode.z == 3)
+		{
+			// Classic CRT scanlines
+			float scan = 0.85 + 0.15 * sin(gl_FragCoord.y * 3.14159265);
+			col *= scan;
+		}
+		fragColor = vec4(col, 1.0);
 	}
 	else
 	{

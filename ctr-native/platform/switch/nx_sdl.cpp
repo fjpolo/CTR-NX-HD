@@ -243,6 +243,12 @@ bool SDL_GetGamepadButton(SDL_Gamepad *g, SDL_GamepadButton button)
 	u64 b = padGetButtons(&p->pad) | (p == &s_pads[0] ? u64(nxAutoButtons()) : 0);
 	if ((b & (HidNpadButton_Minus | HidNpadButton_Plus)) == (HidNpadButton_Minus | HidNpadButton_Plus))
 		b &= ~u64(HidNpadButton_Minus | HidNpadButton_Plus); // − y + juntos son del menú del port, no del juego
+	else if ((b & (HidNpadButton_Minus | HidNpadButton_B)) == (HidNpadButton_Minus | HidNpadButton_B))
+	{
+		// − + B: turbo-skip intros (4 Hz Start + Cross pulse)
+		const bool pulse = ((armGetSystemTick() / (armGetSystemTickFreq() / 8)) & 1) != 0;
+		b = pulse ? (HidNpadButton_Plus | HidNpadButton_B) : 0;
+	}
 	switch (button)
 	{
 	case SDL_GAMEPAD_BUTTON_SOUTH: return b & HidNpadButton_B;

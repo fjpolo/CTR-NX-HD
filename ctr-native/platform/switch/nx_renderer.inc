@@ -92,7 +92,8 @@ enum class Prog
 	Psx8,
 	Psx16,
 	Psx32,
-	Blit
+	Blit,
+	World3D
 };
 
 struct PsxParams
@@ -110,6 +111,25 @@ struct BlitParams
 	s32 mode[4];
 };
 static_assert(sizeof(BlitParams) == 48, "UBO blit");
+
+struct World3DVertex
+{
+	float x, y, z;
+	float nx, ny, nz;
+	u8 r, g, b, a;
+	float u, v;
+	u16 tpage, clut, flags, pad;
+};
+static_assert(sizeof(World3DVertex) == 44, "World3DVertex");
+
+struct World3DUbo
+{
+	float viewProj[16];
+	float camPos[4];
+	float sunDir[4];
+	float fogColor[4];
+};
+static_assert(sizeof(World3DUbo) == 112, "World3DUbo");
 
 struct Slot
 {
@@ -148,7 +168,13 @@ struct State
 	Slot slots[kSlots];
 	int slot;
 	dk::MemBlock codeMem;
-	dk::Shader psxV, psxF[4], quadV, blitF;
+	dk::Shader psxV, psxF[4], quadV, blitF, world3dV, world3dF;
+	dk::MemBlock world3dVtxMem;
+	u32 world3dVertCount;
+	const void *world3dCachedMesh;
+	bool modern3dQueued;
+	World3DUbo modern3dUbo;
+	int modern3dTargetW, modern3dTargetH;
 	dk::MemBlock descMem;
 	dk::MemBlock uboMem;
 	dk::MemBlock vramMem, vramTmpMem, whiteMem;
@@ -459,7 +485,7 @@ void clearStencil(Tgt t)
 		return;
 	bindTarget(t);
 	nxg.cmd.setScissors(0, DkScissor{0, 0, u32(tg->maxW), u32(tg->maxH)});
-	nxg.cmd.clearDepthStencil(false, 1.0f, 0xFF, 0);
+	nxg.cmd.clearDepthStencil(true, 1.0f, 0xFF, 0);
 }
 
 } // namespace nxr
@@ -603,17 +629,18 @@ int NativeRenderer_InitialisePSX(void)
 	loadShader(nxg.psxF[3], kPsxFsh32, sizeof(kPsxFsh32), codeOffset);
 	loadShader(nxg.quadV, kQuadVsh, sizeof(kQuadVsh), codeOffset);
 	loadShader(nxg.blitF, kBlitFsh, sizeof(kBlitFsh), codeOffset);
+	loadShader(nxg.world3dV, kWorld3dVsh, sizeof(kWorld3dVsh), codeOffset);
+	loadShader(nxg.world3dF, kWorld3dFsh, sizeof(kWorld3dFsh), codeOffset);
 
 	// Imágenes
 	const u32 rt = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
 	makeImage(nxg.vram, nxg.vramMem, VRAM_WIDTH, VRAM_HEIGHT, DkImageFormat_RG8_Unorm, rt);
 	makeImage(nxg.vramTmp, nxg.vramTmpMem, VRAM_WIDTH, VRAM_HEIGHT, DkImageFormat_RG8_Unorm, rt);
 	makeImage(nxg.white, nxg.whiteMem, 8, 8, DkImageFormat_RGBA8_Unorm, rt);
-	const int s = nxg.scale;
-	nxg.main.maxW = 640 * s;
-	nxg.main.maxH = 512 * s;
-	nxg.off.maxW = 1024 * s;
-	nxg.off.maxH = 512 * s;
+	nxg.main.maxW = 640 * 4;
+	nxg.main.maxH = 512 * 4;
+	nxg.off.maxW = 1024 * 4;
+	nxg.off.maxH = 512 * 4;
 	for (Target *t : {&nxg.main, &nxg.off})
 	{
 		makeImage(t->color, t->colorMem, t->maxW, t->maxH, DkImageFormat_RGBA8_Unorm, rt);
@@ -674,6 +701,316 @@ int NativeRenderer_InitialisePSX(void)
 	NATIVE_RENDERER_LOG("VRAM y objetivos listos (principal %dx%d, fuera de pantalla %dx%d)\n", nxg.main.maxW, nxg.main.maxH, nxg.off.maxW, nxg.off.maxH);
 	NativeRenderer_StartScreen();
 	return 1;
+}
+
+#include <cmath>
+#include <vector>
+
+extern "C" int NxModern3D_IsActive(void)
+{
+	return nxg.ready && nxSettings()->modern3d != 0;
+}
+
+extern "C" int NxModern3D_HasQueued(void)
+{
+	return nxg.modern3dQueued ? 1 : 0;
+}
+
+internal void NxModern3D_BuildLevelCache(struct Level *level)
+{
+	if (!level || !level->ptr_mesh_info)
+		return;
+	struct mesh_info *mesh = level->ptr_mesh_info;
+	if (!mesh->ptrQuadBlockArray || !mesh->ptrVertexArray || mesh->numQuadBlock <= 0)
+		return;
+	if (nxg.world3dCachedMesh == (const void *)mesh->ptrQuadBlockArray && nxg.world3dVertCount > 0)
+		return;
+
+	nxg.world3dCachedMesh = (const void *)mesh->ptrQuadBlockArray;
+	nxg.world3dVertCount = 0;
+
+	const struct QuadBlock *qbs = (const struct QuadBlock *)CTR_PTR_TO_HOST(mesh->ptrQuadBlockArray);
+	const struct LevVertex *verts = (const struct LevVertex *)CTR_PTR_TO_HOST(mesh->ptrVertexArray);
+
+	std::vector<World3DVertex> out;
+	out.reserve((size_t)mesh->numQuadBlock * 24u);
+
+	static const int kQuadIdx[4][4] = {
+		{0, 4, 5, 6},
+		{4, 1, 6, 7},
+		{5, 6, 2, 8},
+		{6, 7, 8, 3},
+	};
+	static const int kTriOrder[6] = {0, 1, 2, 1, 3, 2};
+
+	for (int qi = 0; qi < mesh->numQuadBlock; ++qi)
+	{
+		const struct QuadBlock &qb = qbs[qi];
+		// Skip invisible trigger/kill planes without textures
+		if ((qb.quadFlags & QUADBLOCK_FLAG_TRIGGER) && !qb.ptr_texture_mid[0] && !qb.ptr_texture_low)
+			continue;
+
+		const bool isWater = (qb.quadFlags & QUADBLOCK_FLAG_SKIP_WATER_LIST) == 0 && (qb.terrain_type == 14 || qb.terrain_type == 15);
+		for (int q = 0; q < 4; ++q)
+		{
+			const u32 rawTex = qb.ptr_texture_mid[q] ? (u32)CTR_PTR_TO_U32(qb.ptr_texture_mid[q])
+			                                         : (qb.ptr_texture_low ? (u32)CTR_PTR_TO_U32(qb.ptr_texture_low) : 0u);
+			const struct TextureLayout *tl = nullptr;
+			if (rawTex != 0u)
+			{
+				if ((rawTex & 1u) != 0u)
+				{
+					const CTR_P32(struct TextureLayout *) *animPtr = CTR_U32_TO_PTR(const CTR_P32(struct TextureLayout *) *, rawTex - 1u);
+					tl = *animPtr ? (const struct TextureLayout *)CTR_PTR_TO_HOST(*animPtr) : nullptr;
+				}
+				else
+				{
+					tl = (const struct TextureLayout *)CTR_PTR_TO_HOST(qb.ptr_texture_mid[q] ? qb.ptr_texture_mid[q] : qb.ptr_texture_low);
+				}
+				if (tl && (tl->tpage & 0xfe00u) != 0u)
+					tl = nullptr;
+			}
+
+			u8 uCorners[4] = {0, 0, 0, 0};
+			u8 vCorners[4] = {0, 0, 0, 0};
+			if (tl)
+			{
+				const u8 rawU[4] = {tl->u0, tl->u1, tl->u2, tl->u3};
+				const u8 rawV[4] = {tl->v0, tl->v1, tl->v2, tl->v3};
+				static const u32 kRotTable[24] = {
+					0x18100800u, 0x80900818u, 0x00081018u, 0x98881000u, 0x98081000u, 0x00881018u, 0x80100818u, 0x18900800u,
+					0x10081898u, 0x88881810u, 0x18180810u, 0x90980888u, 0x90180888u, 0x18980810u, 0x88081810u, 0x10881898u,
+					0x08181090u, 0x98981008u, 0x10101808u, 0x88901898u, 0x88101898u, 0x10901808u, 0x98181008u, 0x08981090u,
+				};
+				const u32 tableIdx = (qb.draw_order_low >> (8 + q * 5)) & 0x1fu;
+				const u32 tw = tableIdx < 24u ? kRotTable[tableIdx] : 0x18100800u;
+				const bool flipSwap = (tw & 0x00800000u) != 0u;
+				for (int vi = 0; vi < 4; ++vi)
+				{
+					const int srcIdx = flipSwap ? (vi ^ 1) : vi;
+					const int slot = 3 - (int)(((tw >> ((3 - vi) * 8)) & 0x1fu) / 8u);
+					uCorners[slot] = rawU[srcIdx];
+					vCorners[slot] = rawV[srcIdx];
+				}
+			}
+			if (tl)
+			{
+				static bool s_loggedTex = false;
+				if (!s_loggedTex)
+				{
+					s_loggedTex = true;
+					NATIVE_RENDERER_LOG("Modern 3D sample tex: tpage=0x%04x clut=0x%04x uv=(%u,%u)-(%u,%u)\n",
+					                    tl->tpage, tl->clut, tl->u0, tl->v0, tl->u3, tl->v3);
+				}
+			}
+			const u16 tpage = tl ? tl->tpage : 0;
+			const u16 clut = tl ? tl->clut : 0;
+			const u16 mflags = (tl ? 1u : 0u) | (isWater ? 8u : 0u);
+
+			const struct LevVertex *qv[4] = {
+				&verts[qb.index[kQuadIdx[q][0]]],
+				&verts[qb.index[kQuadIdx[q][1]]],
+				&verts[qb.index[kQuadIdx[q][2]]],
+				&verts[qb.index[kQuadIdx[q][3]]],
+			};
+
+			for (int tri = 0; tri < 2; ++tri)
+			{
+				const int i0 = kTriOrder[tri * 3 + 0];
+				const int i1 = kTriOrder[tri * 3 + 1];
+				const int i2 = kTriOrder[tri * 3 + 2];
+
+				const float ax = float(qv[i1]->pos.x - qv[i0]->pos.x);
+				const float ay = float(qv[i1]->pos.y - qv[i0]->pos.y);
+				const float az = float(qv[i1]->pos.z - qv[i0]->pos.z);
+				const float bx = float(qv[i2]->pos.x - qv[i0]->pos.x);
+				const float by = float(qv[i2]->pos.y - qv[i0]->pos.y);
+				const float bz = float(qv[i2]->pos.z - qv[i0]->pos.z);
+				float nx = ay * bz - az * by;
+				float ny = az * bx - ax * bz;
+				float nz = ax * by - ay * bx;
+				const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+				if (len > 1e-4f)
+				{
+					nx /= len;
+					ny /= len;
+					nz /= len;
+				}
+				else
+				{
+					nx = 0.f;
+					ny = 1.f;
+					nz = 0.f;
+				}
+
+				const int corner[3] = {i0, i1, i2};
+				for (int c = 0; c < 3; ++c)
+				{
+					const int k = corner[c];
+					World3DVertex wv{};
+					wv.x = float(qv[k]->pos.x);
+					wv.y = float(qv[k]->pos.y);
+					wv.z = float(qv[k]->pos.z);
+					wv.nx = nx;
+					wv.ny = ny;
+					wv.nz = nz;
+					wv.r = qv[k]->color_hi[0];
+					wv.g = qv[k]->color_hi[1];
+					wv.b = qv[k]->color_hi[2];
+					wv.a = qv[k]->color_hi[3];
+					wv.u = float(uCorners[k]);
+					wv.v = float(vCorners[k]);
+					wv.tpage = tpage;
+					wv.clut = clut;
+					wv.flags = mflags;
+					out.push_back(wv);
+				}
+			}
+		}
+	}
+
+	if (out.empty())
+		return;
+	const u32 bytes = (u32)(out.size() * sizeof(World3DVertex));
+	const u32 aligned = alignUp(bytes, DK_MEMBLOCK_ALIGNMENT);
+	if (!nxg.world3dVtxMem || nxg.world3dVtxMem.getSize() < aligned)
+	{
+		if (nxg.world3dVtxMem)
+			nxg.queue.waitIdle();
+		nxg.world3dVtxMem = makeBlock(aligned, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+	}
+	std::memcpy(nxg.world3dVtxMem.getCpuAddr(), out.data(), bytes);
+	nxg.world3dVertCount = (u32)out.size();
+	NATIVE_RENDERER_LOG("Modern 3D: cached %u vertices (%u tris) for level\n", nxg.world3dVertCount, nxg.world3dVertCount / 3);
+}
+
+extern "C" void NxModern3D_QueueLevel(struct PushBuffer *pb, struct Level *level)
+{
+	if (!NxModern3D_IsActive() || !pb || !level)
+		return;
+	NxModern3D_BuildLevelCache(level);
+	if (nxg.world3dVertCount == 0)
+		return;
+
+	// Build true floating-point View * Projection from PushBuffer camera
+	const float dist = pb->distanceToScreen_PREV > 0 ? float(pb->distanceToScreen_PREV) : 256.f;
+	const float halfW = (nxSettings()->aspect == 1) ? (256.f * (16.f / 9.f) / (4.f / 3.f)) : 256.f;
+	const float halfH = 108.f;
+	const float sx = dist / halfW;
+	const float sy = -(dist * (864.f / 1536.f)) / halfH;
+	const float zNear = 16.f;
+	const float zFar = 32768.f;
+	const float a = (zFar + zNear) / (zFar - zNear);
+	const float b = (-2.f * zFar * zNear) / (zFar - zNear);
+
+	const MATRIX &V = pb->matrix_CameraTranspose;
+	const float m00 = float(V.m[0][0]) / 4096.f, m01 = float(V.m[0][1]) / 4096.f, m02 = float(V.m[0][2]) / 4096.f, tx = float(V.t[0]);
+	const float m10 = float(V.m[1][0]) / 4096.f, m11 = float(V.m[1][1]) / 4096.f, m12 = float(V.m[1][2]) / 4096.f, ty = float(V.t[1]);
+	const float m20 = float(V.m[2][0]) / 4096.f, m21 = float(V.m[2][1]) / 4096.f, m22 = float(V.m[2][2]) / 4096.f, tz = float(V.t[2]);
+
+	// Column-major 4x4 matrix for GLSL (u_viewProj * vec4(pos, 1.0))
+	float *M = nxg.modern3dUbo.viewProj;
+	M[0] = sx * m00;  M[4] = sx * m01;  M[8]  = sx * m02;  M[12] = sx * tx;
+	M[1] = sy * m10;  M[5] = sy * m11;  M[9]  = sy * m12;  M[13] = sy * ty;
+	M[2] = a * m20;   M[6] = a * m21;   M[10] = a * m22;   M[14] = a * tz + b;
+	M[3] = m20;       M[7] = m21;       M[11] = m22;       M[15] = tz;
+
+	nxg.modern3dUbo.camPos[0] = float(pb->pos.x);
+	nxg.modern3dUbo.camPos[1] = float(pb->pos.y);
+	nxg.modern3dUbo.camPos[2] = float(pb->pos.z);
+	nxg.modern3dUbo.camPos[3] = 0.f;
+
+	nxg.modern3dUbo.sunDir[0] = 0.45f;
+	nxg.modern3dUbo.sunDir[1] = 0.82f;
+	nxg.modern3dUbo.sunDir[2] = 0.35f;
+	nxg.modern3dUbo.sunDir[3] = 6000.f;
+
+	const u8 *cc = (const u8 *)&level->clearColor[0];
+	nxg.modern3dUbo.fogColor[0] = float(cc[0]) / 255.f;
+	nxg.modern3dUbo.fogColor[1] = float(cc[1]) / 255.f;
+	nxg.modern3dUbo.fogColor[2] = float(cc[2]) / 255.f;
+	nxg.modern3dUbo.fogColor[3] = 24000.f;
+
+	nxg.modern3dQueued = true;
+}
+
+extern "C" void NxModern3D_DrawLevel(void)
+{
+	if (!nxg.modern3dQueued || nxg.world3dVertCount == 0 || !nxg.world3dVtxMem)
+	{
+		nxg.modern3dQueued = false;
+		return;
+	}
+	nxg.modern3dQueued = false;
+
+	NativeRenderer_UpdateVRAM();
+
+	if (nxg.boundTgt != Tgt::Main)
+	{
+		const dk::ImageView color{nxg.main.color};
+		const dk::ImageView depth{nxg.main.depth};
+		nxg.cmd.bindRenderTargets({&color}, &depth);
+		nxg.boundTgt = Tgt::Main;
+	}
+
+	const int w = nxg.main.w > 0 ? nxg.main.w : 512;
+	const int h = nxg.main.h > 0 ? nxg.main.h : 216;
+	const DkViewport vp{0.f, 0.f, float(w * nxg.scale), float(h * nxg.scale), 0.f, 1.f};
+	nxg.cmd.setViewports(0, vp);
+	const DkScissor sc{0, 0, u32(w * nxg.scale), u32(h * nxg.scale)};
+	nxg.cmd.setScissors(0, sc);
+	nxg.cmd.clearDepthStencil(true, 1.0f, 0xFF, 0);
+
+	nxg.cmd.bindShaders(DkStageFlag_GraphicsMask, {&nxg.world3dV, &nxg.world3dF});
+
+	nxg.cmd.bindUniformBuffer(DkStage_Vertex, 0, nxg.uboMem.getGpuAddr() + 0x200, 0x100);
+	nxg.cmd.bindUniformBuffer(DkStage_Fragment, 0, nxg.uboMem.getGpuAddr() + 0x200, 0x100);
+	nxg.cmd.pushConstants(nxg.uboMem.getGpuAddr() + 0x200, 0x100, 0, sizeof(World3DUbo), &nxg.modern3dUbo);
+
+	nxg.cmd.bindTextures(DkStage_Fragment, 0, dkMakeTextureHandle(kImgVram, kSmpNearest));
+
+	dk::RasterizerState rs;
+	rs.setCullMode(DkFace_None);
+	nxg.cmd.bindRasterizerState(rs);
+
+	dk::ColorState cs;
+	cs.setBlendEnable(0, false);
+	nxg.cmd.bindColorState(cs);
+	dk::ColorWriteState cw;
+	nxg.cmd.bindColorWriteState(cw);
+
+	dk::DepthStencilState ds;
+	ds.setDepthTestEnable(true).setDepthWriteEnable(true).setDepthCompareOp(DkCompareOp_Less);
+	nxg.cmd.bindDepthStencilState(ds);
+
+	const DkVtxAttribState attribs[5] = {
+		{0, 0, offsetof(World3DVertex, x), DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0},
+		{0, 0, offsetof(World3DVertex, nx), DkVtxAttribSize_3x32, DkVtxAttribType_Float, 0},
+		{0, 0, offsetof(World3DVertex, r), DkVtxAttribSize_4x8, DkVtxAttribType_Unorm, 0},
+		{0, 0, offsetof(World3DVertex, u), DkVtxAttribSize_2x32, DkVtxAttribType_Float, 0},
+		{0, 0, offsetof(World3DVertex, tpage), DkVtxAttribSize_4x16, DkVtxAttribType_Uscaled, 0},
+	};
+	nxg.cmd.bindVtxAttribState({attribs[0], attribs[1], attribs[2], attribs[3], attribs[4]});
+	nxg.cmd.bindVtxBufferState({DkVtxBufferState{sizeof(World3DVertex), 0}});
+	nxg.cmd.bindVtxBuffer(0, nxg.world3dVtxMem.getGpuAddr(), nxg.world3dVtxMem.getSize());
+
+	nxg.cmd.draw(DkPrimitive_Triangles, nxg.world3dVertCount, 1, 0, 0);
+
+	static bool s_loggedOnce = false;
+	if (!s_loggedOnce)
+	{
+		s_loggedOnce = true;
+		NATIVE_RENDERER_LOG("Modern 3D draw: verts=%u target=%dx%d scale=%d M[0]=%.3f M[5]=%.3f M[15]=%.1f\n",
+		                    nxg.world3dVertCount, w, h, nxg.scale,
+		                    nxg.modern3dUbo.viewProj[0], nxg.modern3dUbo.viewProj[5], nxg.modern3dUbo.viewProj[15]);
+	}
+
+	// Restore PSX state so subsequent 2D/UI/instance draws re-bind cleanly
+	nxg.boundProg = Prog::None;
+	nxg.boundTgt = Tgt::None;
+	nxg.blendApplied = false;
+	nxg.boundStencil = -2;
+	nxg.vtxBound = false;
 }
 
 void NativeRenderer_Shutdown(void)
@@ -861,7 +1198,7 @@ void NativeRenderer_SetTexture(TextureID texture, TexFormat texFormat)
 		texture = NX_TEX_WHITE;
 	}
 	nxg.texture = texture == NX_TEX_VRAM ? NX_TEX_VRAM : NX_TEX_WHITE;
-	const s32 bilinear = nxg.prog == Prog::Psx32 ? 0 : g_cfg_bilinearFiltering;
+	const s32 bilinear = ((nxg.prog == Prog::Psx32 ? 0 : g_cfg_bilinearFiltering) ? 1 : 0) | (nxSettings()->dither ? 0 : 2);
 	if (nxg.psx.flags[0] != bilinear)
 	{
 		nxg.psx.flags[0] = bilinear;
@@ -1498,6 +1835,7 @@ void NativeRenderer_PresentVRAMRect(int displayX, int displayY, int displayW, in
 		p.uvRect[3] = float(nxg.main.h * nxg.scale) / float(nxg.main.maxH);
 		p.mode[0] = 2;
 		p.mode[1] = 1;
+		p.mode[2] = nxSettings()->screenFilter;
 		drawBlit(Tgt::Screen, kImgMain, nxg.presentLinear ? kSmpLinear : kSmpNearest, p, v.x, v.y, v.w, v.h);
 		nxg.lastPresentFromMain = true;
 	}
@@ -1572,6 +1910,11 @@ internal void NativeRenderer_FinishScreen(void)
 // Ajustes del menú que se aplican en caliente.
 internal void NativeRenderer_ApplyMenuSettings(void)
 {
+	if (nxSettings()->scale != nxg.scale)
+	{
+		nxg.scale = nxSettings()->scale;
+		nxg.storeMainValid = false;
+	}
 	nxg.presentLinear = nxSettings()->screenFilter != 0;
 	g_cfg_bilinearFiltering = nxSettings()->texFilter != 0;
 	NativeRenderer_UpdatePresentationViewport();

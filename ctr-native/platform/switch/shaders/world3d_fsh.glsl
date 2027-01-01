@@ -1,0 +1,131 @@
+#version 460
+layout(location = 0) in vec3 v_worldPos;
+layout(location = 1) in vec3 v_normal;
+layout(location = 2) in vec4 v_color;
+layout(location = 3) in vec2 v_uv;
+layout(location = 4) flat in vec4 v_meta; // x: tpage, y: clut, z: flags, w: pad
+
+layout(location = 0) out vec4 fragColor;
+
+layout(binding = 0) uniform sampler2D s_vram;
+
+layout(std140, binding = 0) uniform World3DUbo
+{
+	mat4 u_viewProj;
+	vec4 u_camPos;   // xyz = camera pos, w = time
+	vec4 u_sunDir;   // xyz = normalized sun dir, w = fogStart
+	vec4 u_fogColor; // rgb = fog/sky color, w = fogEnd
+};
+
+vec2 VRAMAt(ivec2 p)
+{
+	ivec2 size = textureSize(s_vram, 0);
+	return texelFetch(s_vram, clamp(ivec2(p.x & 1023, p.y & 511), ivec2(0), size - 1), 0).rg;
+}
+
+vec4 lut(vec2 rg)
+{
+	uint lo = uint(rg.x * 255.0 + 0.5);
+	uint hi = uint(rg.y * 255.0 + 0.5);
+	uint c = (hi << 8) | lo;
+	return vec4(
+		float((c & 31u) << 3),
+		float(((c >> 5) & 31u) << 3),
+		float(((c >> 10) & 31u) << 3),
+		float(((c >> 15) & 1u) << 7)
+	) / 255.0;
+}
+
+vec2 samplePSX(ivec2 t, int pageX, int pageY, int clutX, int clutY, int bits)
+{
+	if (bits == 0)
+	{
+		vec2 comp = VRAMAt(ivec2(pageX + (t.x >> 2), pageY + t.y));
+		int index = t.x & 3;
+		int word = int(((index >> 1) != 0 ? comp.y : comp.x) * 255.0 + 0.5);
+		int entry = (index & 1) != 0 ? (word >> 4) : (word & 15);
+		return VRAMAt(ivec2(clutX + entry, clutY));
+	}
+	else if (bits == 1)
+	{
+		vec2 comp = VRAMAt(ivec2(pageX + (t.x >> 1), pageY + t.y));
+		int entry = int(((t.x & 1) != 0 ? comp.y : comp.x) * 255.0 + 0.5);
+		return VRAMAt(ivec2(clutX + entry, clutY));
+	}
+	return VRAMAt(ivec2(pageX + t.x, pageY + t.y));
+}
+
+vec4 sampleBilinearPSX(vec2 uv, int tpage, int clut, out float visible)
+{
+	int bits = (tpage >> 7) & 3;
+	int pageX = (tpage & 15) * 64;
+	int pageY = ((tpage >> 4) & 1) * 256;
+	int clutX = (clut & 63) * 16;
+	int clutY = (clut >> 6) & 511;
+
+	vec2 f = fract(uv);
+	ivec2 p = ivec2(floor(uv));
+	vec2 c11 = samplePSX(p, pageX, pageY, clutX, clutY, bits);
+	vec2 c21 = samplePSX(p + ivec2(1, 0), pageX, pageY, clutX, clutY, bits);
+	vec2 c12 = samplePSX(p + ivec2(0, 1), pageX, pageY, clutX, clutY, bits);
+	vec2 c22 = samplePSX(p + ivec2(1, 1), pageX, pageY, clutX, clutY, bits);
+
+	float v11 = float(c11.x + c11.y > 0.0);
+	float v21 = float(c21.x + c21.y > 0.0);
+	float v12 = float(c12.x + c12.y > 0.0);
+	float v22 = float(c22.x + c22.y > 0.0);
+	visible = mix(mix(v11, v21, f.x), mix(v12, v22, f.x), f.y);
+
+	vec4 t11 = lut(c11);
+	vec4 t21 = lut(c21);
+	vec4 t12 = lut(c12);
+	vec4 t22 = lut(c22);
+	return mix(mix(t11, t21, f.x), mix(t12, t22, f.x), f.y);
+}
+
+void main()
+{
+	int flags = int(v_meta.z + 0.5);
+	vec3 albedo = v_color.rgb * 2.0;
+	if ((flags & 1) != 0)
+	{
+		float visible = 1.0;
+		vec4 tex = sampleBilinearPSX(v_uv, int(v_meta.x + 0.5), int(v_meta.y + 0.5), visible);
+		if (visible > 0.01)
+		{
+			albedo *= tex.rgb;
+		}
+	}
+
+	vec3 N = normalize(v_normal);
+	if (!gl_FrontFacing) { N = -N; }
+	vec3 V = normalize(u_camPos.xyz - v_worldPos);
+	vec3 L = normalize(u_sunDir.xyz);
+	vec3 H = normalize(L + V);
+
+	// Hemisphere ambient + directional sun + Blinn-Phong specular + rim
+	vec3 hemi = mix(vec3(0.28, 0.26, 0.34), vec3(0.75, 0.82, 0.92), N.y * 0.5 + 0.5);
+	float ndotl = max(dot(N, L), 0.0);
+	float wrapDiff = clamp(dot(N, L) * 0.55 + 0.45, 0.0, 1.0);
+	bool isWater = (flags & 8) != 0;
+	bool isKart = (flags & 4) != 0;
+	float shininess = isWater ? 64.0 : (isKart ? 36.0 : 18.0);
+	float specAmt = isWater ? 0.55 : (isKart ? 0.32 : 0.08);
+	float spec = pow(max(dot(N, H), 0.0), shininess) * specAmt * step(0.0, ndotl);
+	float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * (isKart ? 0.28 : 0.10);
+
+	vec3 lit = albedo * (hemi * 0.48 + vec3(1.02, 0.98, 0.92) * wrapDiff * 0.65)
+	         + vec3(1.0, 0.97, 0.90) * spec
+	         + vec3(0.70, 0.85, 1.0) * rim;
+
+	// Atmospheric distance fog
+	float dist = length(u_camPos.xyz - v_worldPos);
+	float fogFactor = clamp((dist - u_sunDir.w) / max(u_fogColor.w - u_sunDir.w, 1.0), 0.0, 0.72);
+	vec3 finalRgb = mix(lit, u_fogColor.rgb, fogFactor);
+
+	// Subtle vibrance boost
+	float luma = dot(finalRgb, vec3(0.299, 0.587, 0.114));
+	finalRgb = clamp(mix(vec3(luma), finalRgb, 1.10), 0.0, 1.0);
+	fragColor = vec4(finalRgb, 1.0);
+}
+

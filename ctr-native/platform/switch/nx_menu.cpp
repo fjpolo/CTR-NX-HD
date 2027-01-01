@@ -22,7 +22,7 @@ namespace
 {
 
 // ------------------------------------------------------------------------------------------------ ajustes
-NxSettings g_set{2, 1, 0, 0, 0, 100, 1, 60};
+NxSettings g_set{3, 2, 1, 1, 0, 100, 1, 60, 0, 1};
 NxSettings g_saved = g_set, g_defaults = g_set;
 int g_activeScale = 2;
 const char *kIniPath = CTR_NX_ROOT "/ajustes.ini";
@@ -37,8 +37,8 @@ void settingsSave()
 	{
 		std::fprintf(f, "# CTR-NX: ajustes del menú − y + (se pueden borrar: vuelven los de env.txt)\n");
 		std::fprintf(f, "escala=%d\nfiltro_pantalla=%d\nfiltro_texturas=%d\nformato=%d\nfps=%d\nvolumen=%d\nactualizaciones=%d\n"
-		             "imagenes_por_segundo=%d\n", g_set.scale, g_set.screenFilter, g_set.texFilter, g_set.aspect, g_set.showFps, g_set.volume,
-		             g_set.checkUpdates, g_set.fpsTarget);
+		             "imagenes_por_segundo=%d\ntramado=%d\nmodern_3d=%d\n", g_set.scale, g_set.screenFilter, g_set.texFilter, g_set.aspect, g_set.showFps,
+		             g_set.volume, g_set.checkUpdates, g_set.fpsTarget, g_set.dither, g_set.modern3d);
 		std::fclose(f);
 		g_saved = g_set;
 		std::fprintf(stderr, "[nx:menú] ajustes guardados en %s\n", kIniPath);
@@ -160,9 +160,12 @@ struct Row
 
 enum RowId
 {
+	kRowPreset,
+	kRowModern3d,
 	kRowScale,
 	kRowScreenFilter,
 	kRowTexFilter,
+	kRowDither,
 	kRowAspect,
 	kRowFps,
 	kRowFpsTarget,
@@ -192,21 +195,39 @@ int rowsOf(int section, Row *rows)
 	{
 	case 0:
 	{
+		const bool isClassic = (g_set.modern3d == 0 && g_set.scale == 1 && g_set.screenFilter == 3 && g_set.texFilter == 0 &&
+		                        g_set.dither == 1 && g_set.aspect == 0 && g_set.fpsTarget == 30);
+		const bool isEnhanced = (g_set.modern3d == 0 && g_set.scale >= 3 && g_set.screenFilter == 2 && g_set.texFilter == 1 &&
+		                         g_set.dither == 0 && g_set.fpsTarget == 60);
+		const bool isModern3d = (g_set.modern3d == 1 && g_set.scale >= 3 && g_set.fpsTarget == 60);
+		Row &pr = add(Row::Choice, kRowPreset, T("Modo gráfico", "Graphics mode"),
+		              T("3D Moderno: Z-buffer, iluminación real, 16:9 sin estirar. Mejorado: PS1 en HD. Clásico: PS1 original.",
+		                "Modern 3D: Z-buffer, real-time 3D lighting, true 16:9. Enhanced: HD PS1. Classic: authentic PS1."));
+		std::snprintf(pr.value, sizeof pr.value, "%s",
+		              isModern3d ? T("3D MODERNO", "MODERN 3D") :
+		              isEnhanced ? T("MEJORADO", "ENHANCED") :
+		              isClassic  ? T("CLÁSICO", "CLASSIC") : T("PERSONALIZADO", "CUSTOM"));
+		Row &m3 = add(Row::Choice, kRowModern3d, T("Motor 3D moderno", "Modern 3D engine"),
+		              T("Renderiza la pista en 3D real en la GPU con iluminación, niebla, Z-buffer y 16:9 real.",
+		                "Renders the track in true GPU 3D with lighting, specular, fog, Z-buffer and true 16:9."));
+		std::snprintf(m3.value, sizeof m3.value, "%s", g_set.modern3d ? T("SÍ", "ON") : "NO");
 		Row &s = add(Row::Choice, kRowScale, T("Resolución interna", "Internal resolution"),
-		             T("Cuántas veces la resolución de la PS1 se dibuja el juego (x2 = 1280x960). Más alta: más nítido y más trabajo de "
-		               "GPU. Se aplica al volver a abrir el juego.",
-		               "How many times the PS1 resolution the game is drawn at (x2 = 1280x960). Higher: sharper and more GPU work. "
-		               "Applies the next time the game starts."));
-		std::snprintf(s.value, sizeof s.value, "x%d  (%dx%d)%s", g_set.scale, 640 * g_set.scale, 480 * g_set.scale,
-		              g_set.scale != g_activeScale ? T("  · al reiniciar", "  · on restart") : "");
+		             T("Cuántas veces la resolución de la PS1 se dibuja el juego (x3 = 1920x1440). Más alta: más nítido y más trabajo de GPU.",
+		               "How many times the PS1 resolution the game is drawn at (x3 = 1920x1440). Higher: sharper and more GPU work."));
+		std::snprintf(s.value, sizeof s.value, "x%d  (%dx%d)", g_set.scale, 640 * g_set.scale, 480 * g_set.scale);
 		Row &f = add(Row::Choice, kRowScreenFilter, T("Filtro de pantalla", "Screen filter"),
-		             T("Cómo se lleva la imagen a la pantalla: suave (bilineal) o nítido (píxeles enteros).",
-		               "How the picture reaches the screen: smooth (bilinear) or sharp (whole pixels)."));
-		std::snprintf(f.value, sizeof f.value, "%s", g_set.screenFilter ? T("SUAVE", "SMOOTH") : T("NÍTIDO", "SHARP"));
+		             T("Nítido, Suave (bilineal), Mejorado (nitidez + color vivo) o Scanlines CRT.",
+		               "Sharp, Smooth (bilinear), Enhanced (unsharp + vibrance) or CRT Scanlines."));
+		const char *sfNames[] = {T("NÍTIDO", "SHARP"), T("SUAVE", "SMOOTH"), T("MEJORADO", "ENHANCED"), "CRT"};
+		std::snprintf(f.value, sizeof f.value, "%s", sfNames[clampi(g_set.screenFilter, 0, 3)]);
 		Row &t = add(Row::Choice, kRowTexFilter, T("Filtro de texturas", "Texture filter"),
 		             T("Original: texturas pixeladas como en la PS1. Suave: filtro bilineal en las texturas.",
 		               "Original: pixelated textures as on the PS1. Smooth: bilinear texture filtering."));
 		std::snprintf(t.value, sizeof t.value, "%s", g_set.texFilter ? T("SUAVE", "SMOOTH") : T("ORIGINAL", "ORIGINAL"));
+		Row &dt = add(Row::Choice, kRowDither, T("Tramado PS1", "PS1 dithering"),
+		              T("Activado: patrón 4x4 clásico de PS1. Desactivado: degradados limpios de 24 bits.",
+		                "On: classic PS1 4x4 dither pattern. Off: clean 24-bit gradients."));
+		std::snprintf(dt.value, sizeof dt.value, "%s", g_set.dither ? T("SÍ", "ON") : "NO");
 		Row &a = add(Row::Choice, kRowAspect, T("Formato de imagen", "Aspect ratio"),
 		             T("4:3 es la imagen original con bandas a los lados. 16:9 la estira a toda la pantalla.",
 		               "4:3 is the original picture with side bars. 16:9 stretches it to the whole screen."));
@@ -272,11 +293,52 @@ bool stepRow(const Row &r, int dir)
 	const int d = dir == 0 ? 1 : dir;
 	switch (r.id)
 	{
+	case kRowPreset:
+	{
+		const bool isModern3d = (g_set.modern3d == 1 && g_set.scale >= 3 && g_set.fpsTarget == 60);
+		const bool isEnhanced = (g_set.modern3d == 0 && g_set.scale >= 3 && g_set.screenFilter == 2 && g_set.texFilter == 1 &&
+		                         g_set.dither == 0 && g_set.fpsTarget == 60);
+		if (isModern3d)
+		{
+			g_set.modern3d = 0;
+			g_set.scale = 3;
+			g_set.screenFilter = 2;
+			g_set.texFilter = 1;
+			g_set.dither = 0;
+			g_set.aspect = 1;
+			g_set.fpsTarget = 60;
+		}
+		else if (isEnhanced)
+		{
+			g_set.modern3d = 0;
+			g_set.scale = 1;
+			g_set.screenFilter = 3;
+			g_set.texFilter = 0;
+			g_set.dither = 1;
+			g_set.aspect = 0;
+			g_set.fpsTarget = 30;
+		}
+		else
+		{
+			g_set.modern3d = 1;
+			g_set.scale = 3;
+			g_set.screenFilter = 2;
+			g_set.texFilter = 1;
+			g_set.dither = 0;
+			g_set.aspect = 1;
+			g_set.fpsTarget = 60;
+		}
+		return true;
+	}
+	case kRowModern3d: g_set.modern3d ^= 1; return true;
 	case kRowScale:
 		g_set.scale = dir == 0 ? (g_set.scale % 4) + 1 : clampi(g_set.scale + d, 1, 4);
 		return true;
-	case kRowScreenFilter: g_set.screenFilter ^= 1; return true;
+	case kRowScreenFilter:
+		g_set.screenFilter = dir == 0 ? (g_set.screenFilter + 1) % 4 : (g_set.screenFilter + d + 4) % 4;
+		return true;
 	case kRowTexFilter: g_set.texFilter ^= 1; return true;
+	case kRowDither: g_set.dither ^= 1; return true;
 	case kRowAspect: g_set.aspect ^= 1; return true;
 	case kRowFps: g_set.showFps ^= 1; return true;
 	case kRowFpsTarget: g_set.fpsTarget = g_set.fpsTarget == 60 ? 30 : 60; return true;
@@ -933,14 +995,16 @@ void nxSettingsLoad(void)
 {
 	detectLanguage();
 	NxSettings s;
-	s.scale = clampi(nxEnvInt("CTR_NX_SCALE", 2), 1, 4);
-	s.screenFilter = nxEnvInt("CTR_NX_FILTER", 1) != 0;
-	s.texFilter = nxEnvInt("CTR_NX_TEXFILTER", 0) != 0;
-	s.aspect = clampi(nxEnvInt("CTR_NX_ASPECT", 0), 0, 1);
+	s.scale = clampi(nxEnvInt("CTR_NX_SCALE", 3), 1, 4);
+	s.screenFilter = clampi(nxEnvInt("CTR_NX_FILTER", 2), 0, 3);
+	s.texFilter = nxEnvInt("CTR_NX_TEXFILTER", 1) != 0;
+	s.aspect = clampi(nxEnvInt("CTR_NX_ASPECT", 1), 0, 1);
 	s.showFps = nxEnvInt("CTR_NX_FPS", 0) != 0;
 	s.volume = clampi(nxEnvInt("CTR_NX_VOLUME", 100), 0, 100);
 	s.checkUpdates = nxEnvInt("CTR_NX_UPDATES", 1) != 0;
 	s.fpsTarget = nxEnvInt("CTR_NX_FPSTARGET", 60) == 30 ? 30 : 60;
+	s.dither = nxEnvInt("CTR_NX_DITHER", 0) != 0;
+	s.modern3d = nxEnvInt("CTR_NX_MODERN3D", 1) != 0;
 	g_defaults = s;
 	if (FILE *f = std::fopen(kIniPath, "r"))
 	{
@@ -956,7 +1020,7 @@ void nxSettingsLoad(void)
 			if (is("escala"))
 				s.scale = clampi(v, 1, 4);
 			else if (is("filtro_pantalla"))
-				s.screenFilter = v != 0;
+				s.screenFilter = clampi(v, 0, 3);
 			else if (is("filtro_texturas"))
 				s.texFilter = v != 0;
 			else if (is("formato"))
@@ -969,6 +1033,10 @@ void nxSettingsLoad(void)
 				s.checkUpdates = v != 0;
 			else if (is("imagenes_por_segundo"))
 				s.fpsTarget = v == 30 ? 30 : 60;
+			else if (is("tramado"))
+				s.dither = v != 0;
+			else if (is("modern_3d"))
+				s.modern3d = v != 0;
 		}
 		std::fclose(f);
 		std::fprintf(stderr, "[nx:menú] ajustes de %s\n", kIniPath);
