@@ -1002,9 +1002,10 @@ internal void NxModern3D_BuildLevelCache(struct Level *level)
 		// Skip invisible trigger/kill-plane/collision-only blocks
 		if ((qb.quadFlags & (QUADBLOCK_FLAG_TRIGGER | QUADBLOCK_FLAG_KILL_PLANE)) != 0)
 			continue;
-		// Skip editor-only bright-red invisible boundary walls
+		// Skip editor-only bright-red invisible boundary walls (untextured only, so Dingo Canyon red rocks stay visible)
 		const struct LevVertex &v0 = verts[qb.index[0]];
-		if (v0.color_hi[0] >= 220 && v0.color_hi[1] <= 15 && v0.color_hi[2] <= 15)
+		if (!qb.ptr_texture_mid[0] && !qb.ptr_texture_mid[1] && !qb.ptr_texture_mid[2] && !qb.ptr_texture_mid[3] && !qb.ptr_texture_low &&
+		    v0.color_hi[0] >= 220 && v0.color_hi[1] <= 15 && v0.color_hi[2] <= 15)
 			continue;
 
 		const bool isWater = (qb.terrain_type == TERRAIN_WATER);
@@ -1025,8 +1026,6 @@ internal void NxModern3D_BuildLevelCache(struct Level *level)
 				{
 					tl = (const struct TextureLayout *)CTR_PTR_TO_HOST(qb.ptr_texture_mid[q] ? qb.ptr_texture_mid[q] : qb.ptr_texture_low);
 				}
-				if (tl && (tl->tpage & 0xfe00u) != 0u)
-					tl = nullptr;
 			}
 
 			u8 uCorners[4] = {0, 0, 0, 0};
@@ -1416,6 +1415,11 @@ extern "C" int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext
 			emitObj(s_kartModel, roll, pitch);
 			if (s_wheelModel.valid)
 			{
+				const float dx = tx - nxg.modern3dUbo.camPos[0];
+				const float dy = ty - nxg.modern3dUbo.camPos[1];
+				const float dz = tz - nxg.modern3dUbo.camPos[2];
+				if (dx * dx + dy * dy + dz * dz < 2200.f * 2200.f)
+				{
 				const float steer = drv ? float(drv->wheelRotation) * (0.42f / 64.f) : 0.f;
 				float &spin = s_wheelSpin[ctx->inst];
 				if (drv)
@@ -1464,6 +1468,7 @@ extern "C" int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext
 						wv.flags = 1u | 4u;
 						s_objVerts.push_back(wv);
 					}
+				}
 				}
 			}
 		}
