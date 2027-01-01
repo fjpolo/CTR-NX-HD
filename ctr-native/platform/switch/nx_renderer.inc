@@ -1349,12 +1349,13 @@ extern "C" int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext
 		    (ctx->inst->thread->modelIndex == DYNAMIC_PLAYER || ctx->inst->thread->modelIndex == DYNAMIC_ROBOT_CAR || ctx->inst->thread->modelIndex == DYNAMIC_GHOST))
 		{
 			drv = (const struct Driver *)ctx->inst->thread->object;
-			const float driftMult = (drv->kartState == KS_DRIFTING) ? 1.45f : 1.0f;
-			const float targetRoll = float(drv->wheelRotation) * (0.14f / 64.f) * driftMult;
-			const float targetPitch = std::clamp(-float(drv->ySpeed) * 0.00018f, -0.18f, 0.18f);
+			const float driftMult = (drv->kartState == KS_DRIFTING) ? 1.35f : 1.0f;
+			const float targetRoll = std::clamp(float(drv->wheelRotation) * (0.09f / 64.f) * driftMult, -0.11f, 0.11f);
+			const float ys = (std::abs(drv->ySpeed) > 120) ? float(drv->ySpeed) : 0.f;
+			const float targetPitch = std::clamp(-ys * 0.00010f, -0.08f, 0.08f);
 			auto &tp = s_kartTilt[ctx->inst];
-			tp.first += (targetRoll - tp.first) * 0.22f;
-			tp.second += (targetPitch - tp.second) * 0.22f;
+			tp.first += (targetRoll - tp.first) * 0.12f;
+			tp.second += (targetPitch - tp.second) * 0.12f;
 			roll = tp.first;
 			pitch = tp.second;
 		}

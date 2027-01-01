@@ -108,7 +108,8 @@ bool discardForSemiTransPass(float visible, float stpVisible, float nonStpVisibl
 
 vec4 bilinearTextureSample(vec2 P)
 {
-	vec2 frac = clamp((fract(P) - 0.5) * 2.5 + 0.5, 0.0, 1.0);
+	vec2 rawFrac = fract(P);
+	vec2 frac = clamp((rawFrac - 0.5) * 1.45 + 0.5, 0.0, 1.0);
 	vec2 pixel = floor(P);
 	vec2 C11 = samplePSX(pixel);
 	vec2 C21 = samplePSX(pixel + vec2(1.0, 0.0));
@@ -135,8 +136,29 @@ vec4 bilinearTextureSample(vec2 P)
 	float nonStp = n11 * w11 + n21 * w21 + n12 * w12 + n22 * w22;
 	sampledStp = stp;
 	if (discardForSemiTransPass(axm, stp, nonStp)) { discard; }
-	// Premultiplied alpha-aware blend eliminates dark halos around HUD icons and fonts
-	vec4 t = (lut(C11) * (v11 * w11) + lut(C21) * (v21 * w21) + lut(C12) * (v12 * w12) + lut(C22) * (v22 * w22)) / max(axm, 0.001);
+	// Premultiplied alpha-aware blend + subtle diagonal anti-aliasing for HUD portraits & items
+	vec4 c11 = lut(C11), c21 = lut(C21), c12 = lut(C12), c22 = lut(C22);
+	float d1 = length(c11.rgb - c22.rgb);
+	float d2 = length(c21.rgb - c12.rgb);
+	if (d1 < 0.15 && d2 > 0.25 && v11 > 0.5 && v22 > 0.5)
+	{
+		float diag = clamp(1.0 - abs(rawFrac.x - rawFrac.y) * 2.0, 0.0, 1.0);
+		vec4 dCol = mix(c11, c22, 0.5);
+		vec4 base = (c11 * (v11 * w11) + c21 * (v21 * w21) + c12 * (v12 * w12) + c22 * (v22 * w22)) / max(axm, 0.001);
+		vec4 t = mix(base, dCol, diag * 0.65);
+		t.w = 1.0 - t.w;
+		return t;
+	}
+	if (d2 < 0.15 && d1 > 0.25 && v21 > 0.5 && v12 > 0.5)
+	{
+		float diag = clamp(1.0 - abs((1.0 - rawFrac.x) - rawFrac.y) * 2.0, 0.0, 1.0);
+		vec4 dCol = mix(c21, c12, 0.5);
+		vec4 base = (c11 * (v11 * w11) + c21 * (v21 * w21) + c12 * (v12 * w12) + c22 * (v22 * w22)) / max(axm, 0.001);
+		vec4 t = mix(base, dCol, diag * 0.65);
+		t.w = 1.0 - t.w;
+		return t;
+	}
+	vec4 t = (c11 * (v11 * w11) + c21 * (v21 * w21) + c12 * (v12 * w12) + c22 * (v22 * w22)) / max(axm, 0.001);
 	t.w = 1.0 - t.w;
 	return t;
 }
