@@ -747,6 +747,7 @@ internal std::unordered_map<std::string, ModernObjModel> s_modelCache;
 internal ModernObjModel s_kartModel;
 internal ModernObjModel s_wheelModel;
 internal std::unordered_map<const void *, float> s_wheelSpin;
+internal std::unordered_map<const void *, std::pair<float, float>> s_kartTilt;
 internal bool s_kartChecked = false;
 internal bool s_modern3dInLevel = false;
 
@@ -1329,17 +1330,53 @@ extern "C" int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext
 		const float m20 = float(M.m[2][0]) / 4096.f, m21 = float(M.m[2][1]) / 4096.f, m22 = float(M.m[2][2]) / 4096.f;
 		const float tx = float(M.t[0]), ty = float(M.t[1]), tz = float(M.t[2]);
 
-		auto emitObj = [&](const ModernObjModel &mod) {
+		const char *mname = (ctx->inst->model && ctx->inst->model->name[0]) ? ctx->inst->model->name : ctx->mh->name;
+		const bool isKartDriver = s_kartModel.valid && mname && !std::strstr(mname, "dance") && !std::strstr(mname, "select") &&
+		    (std::strncmp(mname, "crash", 5) == 0 || std::strncmp(mname, "coco", 4) == 0 ||
+		     std::strncmp(mname, "cortex", 6) == 0 || std::strncmp(mname, "tiny", 4) == 0 ||
+		     std::strncmp(mname, "dingo", 5) == 0 || std::strncmp(mname, "polar", 5) == 0 ||
+		     std::strncmp(mname, "pura", 4) == 0 || std::strncmp(mname, "ngin", 4) == 0);
+
+		float roll = 0.f, pitch = 0.f;
+		const struct Driver *drv = nullptr;
+		if (isKartDriver && ctx->inst->thread && ctx->inst->thread->object &&
+		    (ctx->inst->thread->modelIndex == DYNAMIC_PLAYER || ctx->inst->thread->modelIndex == DYNAMIC_ROBOT_CAR || ctx->inst->thread->modelIndex == DYNAMIC_GHOST))
+		{
+			drv = (const struct Driver *)ctx->inst->thread->object;
+			const float driftMult = (drv->kartState == KS_DRIFTING) ? 1.45f : 1.0f;
+			const float targetRoll = float(drv->wheelRotation) * (0.14f / 64.f) * driftMult;
+			const float targetPitch = std::clamp(-float(drv->ySpeed) * 0.00018f, -0.18f, 0.18f);
+			auto &tp = s_kartTilt[ctx->inst];
+			tp.first += (targetRoll - tp.first) * 0.22f;
+			tp.second += (targetPitch - tp.second) * 0.22f;
+			roll = tp.first;
+			pitch = tp.second;
+		}
+		const float cr = std::cos(roll), sr = std::sin(roll);
+		const float cp = std::cos(pitch), sp = std::sin(pitch);
+
+		auto emitObj = [&](const ModernObjModel &mod, float rAmt, float pAmt) {
+			const float crr = (rAmt != 0.f) ? cr : 1.f, srr = (rAmt != 0.f) ? sr : 0.f;
+			const float cpp = (pAmt != 0.f) ? cp : 1.f, spp = (pAmt != 0.f) ? sp : 0.f;
 			for (const auto &ov : mod.verts)
 			{
-				const float lx = ov.x * isx, ly = ov.y * isy, lz = ov.z * isz;
+				const float py = ov.y - 18.f;
+				const float rx = ov.x * crr - py * srr;
+				const float ry0 = ov.x * srr + py * crr;
+				const float ry = ry0 * cpp - ov.z * spp + 18.f;
+				const float rz = ry0 * spp + ov.z * cpp;
+				const float lx = rx * isx, ly = ry * isy, lz = rz * isz;
 				World3DVertex wv{};
 				wv.x = m00 * lx + m01 * ly + m02 * lz + tx;
 				wv.y = m10 * lx + m11 * ly + m12 * lz + ty;
 				wv.z = m20 * lx + m21 * ly + m22 * lz + tz;
-				float nx = m00 * ov.nx + m01 * ov.ny + m02 * ov.nz;
-				float ny = m10 * ov.nx + m11 * ov.ny + m12 * ov.nz;
-				float nz = m20 * ov.nx + m21 * ov.ny + m22 * ov.nz;
+				const float rnx = ov.nx * crr - ov.ny * srr;
+				const float rny0 = ov.nx * srr + ov.ny * crr;
+				const float rny = rny0 * cpp - ov.nz * spp;
+				const float rnz = rny0 * spp + ov.nz * cpp;
+				float nx = m00 * rnx + m01 * rny + m02 * rnz;
+				float ny = m10 * rnx + m11 * rny + m12 * rnz;
+				float nz = m20 * rnx + m21 * rny + m22 * rnz;
 				const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
 				if (nl > 1e-4f) { nx /= nl; ny /= nl; nz /= nl; }
 				wv.nx = nx; wv.ny = ny; wv.nz = nz;
@@ -1362,26 +1399,16 @@ extern "C" int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext
 			}
 		};
 
-		emitObj(*ext);
-		const char *mname = (ctx->inst->model && ctx->inst->model->name[0]) ? ctx->inst->model->name : ctx->mh->name;
-		if (s_kartModel.valid && mname && !std::strstr(mname, "dance") && !std::strstr(mname, "select") &&
-		    (std::strncmp(mname, "crash", 5) == 0 || std::strncmp(mname, "coco", 4) == 0 ||
-		     std::strncmp(mname, "cortex", 6) == 0 || std::strncmp(mname, "tiny", 4) == 0 ||
-		     std::strncmp(mname, "dingo", 5) == 0 || std::strncmp(mname, "polar", 5) == 0 ||
-		     std::strncmp(mname, "pura", 4) == 0 || std::strncmp(mname, "ngin", 4) == 0))
+		emitObj(*ext, roll, pitch);
+		if (isKartDriver)
 		{
-			emitObj(s_kartModel);
+			emitObj(s_kartModel, roll, pitch);
 			if (s_wheelModel.valid)
 			{
-				float steer = 0.f;
+				const float steer = drv ? float(drv->wheelRotation) * (0.42f / 64.f) : 0.f;
 				float &spin = s_wheelSpin[ctx->inst];
-				if (ctx->inst->thread && ctx->inst->thread->object &&
-				    (ctx->inst->thread->modelIndex == DYNAMIC_PLAYER || ctx->inst->thread->modelIndex == DYNAMIC_ROBOT_CAR || ctx->inst->thread->modelIndex == DYNAMIC_GHOST))
-				{
-					const struct Driver *drv = (const struct Driver *)ctx->inst->thread->object;
-					steer = float(drv->wheelRotation) * (0.42f / 64.f);
+				if (drv)
 					spin += float(drv->speedApprox) * 0.00018f;
-				}
 				const struct { float ax, ay, az, mx, st; } wheels[4] = {
 					{ 35.86f, 22.56f,  36.62f,  1.f, steer},
 					{-35.87f, 22.56f,  36.62f, -1.f, steer},
