@@ -149,7 +149,7 @@ void main()
 		float hz = 0.5 * (microNoise(wp1 + vec2(0.0, 0.14)) + microNoise(wp2 + vec2(0.0, 0.14))) - h0;
 		N = normalize(N + vec3(hx, 0.0, hz) * 1.15);
 	}
-	else if (!isKart && detailFade > 0.01)
+	else if (!isKart && (flags & 8) == 0 && detailFade > 0.01)
 	{
 		vec2 dp = v_worldPos.xz * 0.055;
 		float n0 = microNoise(dp);
