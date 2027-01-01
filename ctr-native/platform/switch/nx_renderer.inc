@@ -880,11 +880,11 @@ internal void NxModern3D_BuildLevelCache(struct Level *level)
 	for (int qi = 0; qi < mesh->numQuadBlock; ++qi)
 	{
 		const struct QuadBlock &qb = qbs[qi];
-		// Skip invisible trigger/kill planes without textures
-		if ((qb.quadFlags & QUADBLOCK_FLAG_TRIGGER) && !qb.ptr_texture_mid[0] && !qb.ptr_texture_low)
+		// Skip invisible trigger/kill-plane/collision-only blocks
+		if ((qb.quadFlags & (QUADBLOCK_FLAG_TRIGGER | QUADBLOCK_FLAG_KILL_PLANE)) != 0)
 			continue;
 
-		const bool isWater = (qb.terrain_type == TERRAIN_WATER) || ((qb.quadFlags & QUADBLOCK_FLAG_SKIP_WATER_LIST) == 0 && (qb.terrain_type == 14 || qb.terrain_type == 15));
+		const bool isWater = (qb.terrain_type == TERRAIN_WATER) || ((qb.quadFlags & QUADBLOCK_FLAG_SKIP_WATER_LIST) == 0);
 		for (int q = 0; q < 4; ++q)
 		{
 			const u32 rawTex = qb.ptr_texture_mid[q] ? (u32)CTR_PTR_TO_U32(qb.ptr_texture_mid[q])
@@ -927,16 +927,8 @@ internal void NxModern3D_BuildLevelCache(struct Level *level)
 					vCorners[slot] = rawV[srcIdx];
 				}
 			}
-			if (tl)
-			{
-				static bool s_loggedTex = false;
-				if (!s_loggedTex)
-				{
-					s_loggedTex = true;
-					NATIVE_RENDERER_LOG("Modern 3D sample tex: tpage=0x%04x clut=0x%04x uv=(%u,%u)-(%u,%u)\n",
-					                    tl->tpage, tl->clut, tl->u0, tl->v0, tl->u3, tl->v3);
-				}
-			}
+			if (!tl)
+				continue;
 			const u16 tpage = tl ? tl->tpage : 0;
 			const u16 clut = tl ? tl->clut : 0;
 			const u16 mflags = (tl ? 1u : 0u) | (isWater ? 8u : 0u);
