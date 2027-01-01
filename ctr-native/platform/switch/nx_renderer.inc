@@ -1017,8 +1017,9 @@ internal void NxModern3D_BuildLevelCache(struct Level *level)
 			{
 				if ((rawTex & 1u) != 0u)
 				{
-					const CTR_P32(struct TextureLayout *) *animPtr = CTR_U32_TO_PTR(const CTR_P32(struct TextureLayout *) *, rawTex - 1u);
-					tl = *animPtr ? (const struct TextureLayout *)CTR_PTR_TO_HOST(*animPtr) : nullptr;
+					const struct AnimTex *at = CTR_U32_TO_PTR(const struct AnimTex *, rawTex - 1u);
+					const struct IconGroup4 *ig = (at && at->ptrActiveTex) ? (const struct IconGroup4 *)CTR_PTR_TO_HOST(at->ptrActiveTex) : nullptr;
+					tl = ig ? &ig->near : nullptr;
 				}
 				else
 				{
