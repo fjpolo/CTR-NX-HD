@@ -92,3 +92,4 @@ For PS1-geometry instances (`s_instVerts`), `NxModern3D_RefineInstances()` welds
 - **Sharp-Bilinear PSX Sampling (`sampleSharpPSX`)**: Snaps UVs toward texel centers inside `4×` upscaled PS1 VRAM pages (`4bpp`, `8bpp`, `16bpp` CLUT lookup) to eliminate blocky nearest-neighbor stair-stepping without blurring pixel art.
 - **HD Atlas Sampling**: When `v_meta.w > 0.5`, samples `s_hdAtlas` (`2048×2048` `RGBA8`).
 - **Lighting**: Hemisphere ambient (`hemi`), wrapped diffuse (`wrapDiff`), Blinn-Phong specular (`shininess = 48.0`, `spec = 0.42` for `isKart`), and Fresnel rim lighting (`0.34` for `isKart`). Static world-space ground micro-noise is disabled on `isKart` so noise never swims across moving characters or karts.
+

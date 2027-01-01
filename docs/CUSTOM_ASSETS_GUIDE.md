@@ -62,3 +62,4 @@ The renderer logs every unseen model name once to `runtime.log` (`Modern 3D mode
 3. Unique PS1 textures from the current level are written as PNGs into `sdmc:/switch/ctr-nx/modern/dump/` with exact hash filenames (`tex_<tpage>_<clut>_<umin>_<vmin>_<umax>_<vmax>.png`).
 4. Upscale any dumped PNGs (up to `512×512`) and place them with the **exact same filename** in `sdmc:/switch/ctr-nx/modern/textures/`.
 5. Re-enter the track—the `2048×2048` `s_hdAtlas` will automatically load and bind them.
+
