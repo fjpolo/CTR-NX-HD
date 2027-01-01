@@ -133,7 +133,7 @@ void main()
 		}
 	}
 
-	bool isWater = (flags & 8) != 0;
+	bool isWater = false;
 	bool isKart = (flags & 4) != 0;
 	vec3 N = normalize(v_normal);
 	if (!gl_FrontFacing) { N = -N; }

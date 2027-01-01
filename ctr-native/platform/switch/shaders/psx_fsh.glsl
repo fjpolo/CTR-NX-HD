@@ -108,7 +108,7 @@ bool discardForSemiTransPass(float visible, float stpVisible, float nonStpVisibl
 
 vec4 bilinearTextureSample(vec2 P)
 {
-	vec2 frac = fract(P);
+	vec2 frac = clamp((fract(P) - 0.5) * 2.5 + 0.5, 0.0, 1.0);
 	vec2 pixel = floor(P);
 	vec2 C11 = samplePSX(pixel);
 	vec2 C21 = samplePSX(pixel + vec2(1.0, 0.0));
@@ -126,20 +126,17 @@ vec4 bilinearTextureSample(vec2 P)
 	float n21 = v21 - s21;
 	float n12 = v12 - s12;
 	float n22 = v22 - s22;
-	float ax1 = mix(v11, v21, frac.x);
-	float ax2 = mix(v12, v22, frac.x);
-	float axm = mix(ax1, ax2, frac.y);
-	float sx1 = mix(s11, s21, frac.x);
-	float sx2 = mix(s12, s22, frac.x);
-	float stp = mix(sx1, sx2, frac.y);
-	float nx1 = mix(n11, n21, frac.x);
-	float nx2 = mix(n12, n22, frac.x);
-	float nonStp = mix(nx1, nx2, frac.y);
+	float w11 = (1.0 - frac.x) * (1.0 - frac.y);
+	float w21 = frac.x * (1.0 - frac.y);
+	float w12 = (1.0 - frac.x) * frac.y;
+	float w22 = frac.x * frac.y;
+	float axm = v11 * w11 + v21 * w21 + v12 * w12 + v22 * w22;
+	float stp = s11 * w11 + s21 * w21 + s12 * w12 + s22 * w22;
+	float nonStp = n11 * w11 + n21 * w21 + n12 * w12 + n22 * w22;
 	sampledStp = stp;
 	if (discardForSemiTransPass(axm, stp, nonStp)) { discard; }
-	vec4 x1 = mix(lut(C11), lut(C21), frac.x);
-	vec4 x2 = mix(lut(C12), lut(C22), frac.x);
-	vec4 t = mix(x1, x2, frac.y);
+	// Premultiplied alpha-aware blend eliminates dark halos around HUD icons and fonts
+	vec4 t = (lut(C11) * (v11 * w11) + lut(C21) * (v21 * w21) + lut(C12) * (v12 * w12) + lut(C22) * (v22 * w22)) / max(axm, 0.001);
 	t.w = 1.0 - t.w;
 	return t;
 }
