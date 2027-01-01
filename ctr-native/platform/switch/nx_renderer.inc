@@ -711,6 +711,8 @@ int NativeRenderer_InitialisePSX(void)
 #include <cmath>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
+#include <string>
 
 extern "C" int NxModern3D_IsActive(void)
 {
@@ -731,7 +733,90 @@ struct HdAtlasRect
 internal std::unordered_map<uint64_t, HdAtlasRect> s_hdAtlasMap;
 internal int s_hdAtlasX = 0, s_hdAtlasY = 0, s_hdAtlasRowH = 0;
 internal std::vector<World3DVertex> s_instVerts;
+internal std::vector<World3DVertex> s_objVerts;
+internal std::unordered_set<const void *> s_emittedModelInsts;
 internal const struct PushBuffer *s_modern3dPb = nullptr;
+
+struct ModernObjModel
+{
+	bool valid = false;
+	std::vector<nxm::ObjMeshVertex> verts;
+	HdAtlasRect tex{false, 0.f, 0.f, 0.f, 0.f};
+};
+internal std::unordered_map<std::string, ModernObjModel> s_modelCache;
+internal ModernObjModel s_kartModel;
+internal bool s_kartChecked = false;
+internal bool s_modern3dInLevel = false;
+
+internal HdAtlasRect NxModern3D_LoadPngIntoAtlas(const char *fullPath)
+{
+	HdAtlasRect empty{false, 0.f, 0.f, 0.f, 0.f};
+	int w = 0, h = 0;
+	std::vector<uint8_t> pixels;
+	if (!nxm::loadRgbaImage(fullPath, w, h, pixels) || w > 512 || h > 512)
+		return empty;
+
+	if (s_hdAtlasX + w > 2048)
+	{
+		s_hdAtlasX = 0;
+		s_hdAtlasY += s_hdAtlasRowH;
+		s_hdAtlasRowH = 0;
+	}
+	if (s_hdAtlasY + h > 2048)
+		return empty;
+
+	const u32 bytes = (u32)(w * h * 4);
+	void *cpu = nullptr;
+	const DkGpuAddr addr = allocUpload(bytes, &cpu);
+	if (cpu)
+	{
+		std::memcpy(cpu, pixels.data(), bytes);
+		nxg.cmd.copyBufferToImage(DkCopyBuf{addr, 0, 0}, dk::ImageView{nxg.hdAtlas},
+		                          DkImageRect{u32(s_hdAtlasX), u32(s_hdAtlasY), 0, u32(w), u32(h), 1});
+		nxg.cmd.barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+	}
+
+	HdAtlasRect rect;
+	rect.valid = true;
+	rect.u0 = (float(s_hdAtlasX) + 0.5f) / 2048.f;
+	rect.v0 = (float(s_hdAtlasY) + 0.5f) / 2048.f;
+	rect.u1 = (float(s_hdAtlasX + w) - 0.5f) / 2048.f;
+	rect.v1 = (float(s_hdAtlasY + h) - 0.5f) / 2048.f;
+	s_hdAtlasX += w;
+	if (h > s_hdAtlasRowH)
+		s_hdAtlasRowH = h;
+	return rect;
+}
+
+internal const ModernObjModel *NxModern3D_GetOrLoadModel(const struct Instance *inst, const struct ModelHeader *mh)
+{
+	char nameBuf[32] = {};
+	const char *rawName = (inst && inst->model && inst->model->name[0]) ? inst->model->name : (mh ? mh->name : "");
+	snprintf(nameBuf, sizeof nameBuf, "%s", rawName);
+	if (!nameBuf[0])
+		return nullptr;
+
+	auto it = s_modelCache.find(nameBuf);
+	if (it != s_modelCache.end())
+		return it->second.valid ? &it->second : nullptr;
+
+	ModernObjModel m;
+	char objPath[256], pngPath[256];
+	snprintf(objPath, sizeof objPath, CTR_NX_ROOT "/modern/models/%s.obj", nameBuf);
+	if (nxm::loadObjMesh(objPath, m.verts) && !m.verts.empty())
+	{
+		snprintf(pngPath, sizeof pngPath, CTR_NX_ROOT "/modern/models/%s.png", nameBuf);
+		m.tex = NxModern3D_LoadPngIntoAtlas(pngPath);
+		m.valid = true;
+		NATIVE_RENDERER_LOG("Modern 3D: loaded model %s (%zu verts, tex=%d)\n", nameBuf, m.verts.size(), m.tex.valid ? 1 : 0);
+	}
+	else
+	{
+		NATIVE_RENDERER_LOG("Modern 3D model seen: %s (mh=%s)\n", nameBuf, (mh && mh->name[0]) ? mh->name : "?");
+	}
+	auto [ins, _] = s_modelCache.emplace(nameBuf, std::move(m));
+	return ins->second.valid ? &ins->second : nullptr;
+}
 
 internal HdAtlasRect NxModern3D_GetOrLoadHdTex(const struct TextureLayout *tl)
 {
@@ -1113,8 +1198,21 @@ extern "C" void NxModern3D_QueueLevel(struct PushBuffer *pb, struct Level *level
 	nxg.modern3dUbo.fogColor[3] = 24000.f;
 
 	nxg.modern3dQueued = true;
+	s_modern3dInLevel = true;
 	s_modern3dPb = pb;
+}
+
+extern "C" int NxModern3D_HasKartObj(void)
+{
+	return (s_modern3dInLevel && s_kartModel.valid) ? 1 : 0;
+}
+
+extern "C" void NxModern3D_EndNonLevelFrame(void)
+{
+	s_modern3dInLevel = false;
 	s_instVerts.clear();
+	s_objVerts.clear();
+	s_emittedModelInsts.clear();
 }
 
 internal void NxModern3D_RefineInstances(std::vector<World3DVertex> &verts)
@@ -1157,115 +1255,125 @@ internal void NxModern3D_RefineInstances(std::vector<World3DVertex> &verts)
 		const float cx = ey1 * ez2 - ez1 * ey2;
 		const float cy = ez1 * ex2 - ex1 * ez2;
 		const float cz = ex1 * ey2 - ey1 * ex2;
-		const float area = std::sqrt(cx * cx + cy * cy + cz * cz);
-		if (area < 1e-4f)
+		if (cx * cx + cy * cy + cz * cz < 1e-6f)
 			continue;
 		for (int k = 0; k < 3; ++k)
 		{
-			const World3DVertex &vk = verts[t * 3 + k];
-			AccumN &an = normMap[makeKey(vk)];
+			AccumN &an = normMap[makeKey(verts[t * 3 + k])];
 			an.x += cx;
 			an.y += cy;
 			an.z += cz;
 		}
 	}
 
-	auto makeMid = [](const World3DVertex &a, const World3DVertex &b) -> World3DVertex {
-		World3DVertex m = a;
-		const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
-		const float edgeLen = std::sqrt(dx * dx + dy * dy + dz * dz);
-		float mx = 0.5f * (a.x + b.x);
-		float my = 0.5f * (a.y + b.y);
-		float mz = 0.5f * (a.z + b.z);
-		float nx = a.nx + b.nx, ny = a.ny + b.ny, nz = a.nz + b.nz;
-		const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
-		if (nlen > 1e-4f)
-		{
-			nx /= nlen;
-			ny /= nlen;
-			nz /= nlen;
-			const float ndot = a.nx * b.nx + a.ny * b.ny + a.nz * b.nz;
-			if (ndot > 0.35f && edgeLen > 1e-2f)
-			{
-				const float d0 = dx * a.nx + dy * a.ny + dz * a.nz;
-				const float d1 = dx * b.nx + dy * b.ny + dz * b.nz;
-				float h = 0.20f * (d0 - d1);
-				const float maxH = 0.16f * edgeLen;
-				if (h > maxH) h = maxH;
-				if (h < -maxH) h = -maxH;
-				mx += h * nx;
-				my += h * ny;
-				mz += h * nz;
-			}
-		}
-		else
-		{
-			nx = a.nx;
-			ny = a.ny;
-			nz = a.nz;
-		}
-		m.x = mx; m.y = my; m.z = mz;
-		m.nx = nx; m.ny = ny; m.nz = nz;
-		m.r = (u8)((int(a.r) + int(b.r)) >> 1);
-		m.g = (u8)((int(a.g) + int(b.g)) >> 1);
-		m.b = (u8)((int(a.b) + int(b.b)) >> 1);
-		m.a = (u8)((int(a.a) + int(b.a)) >> 1);
-		m.u = 0.5f * (a.u + b.u);
-		m.v = 0.5f * (a.v + b.v);
-		return m;
-	};
-
-	std::vector<World3DVertex> out;
-	out.reserve(triCount * 12);
-	for (size_t t = 0; t < triCount; ++t)
+	for (size_t i = 0; i < verts.size(); ++i)
 	{
-		World3DVertex v[3] = {verts[t * 3 + 0], verts[t * 3 + 1], verts[t * 3 + 2]};
-		for (int k = 0; k < 3; ++k)
+		World3DVertex &v = verts[i];
+		auto it = normMap.find(makeKey(v));
+		if (it != normMap.end())
 		{
-			auto it = normMap.find(makeKey(v[k]));
-			if (it != normMap.end())
+			const float sx = it->second.x, sy = it->second.y, sz = it->second.z;
+			const float slen = std::sqrt(sx * sx + sy * sy + sz * sz);
+			if (slen > 1e-4f)
 			{
-				const float sx = it->second.x, sy = it->second.y, sz = it->second.z;
-				const float slen = std::sqrt(sx * sx + sy * sy + sz * sz);
-				if (slen > 1e-4f)
+				const float nx = sx / slen, ny = sy / slen, nz = sz / slen;
+				if (nx * v.nx + ny * v.ny + nz * v.nz > 0.55f)
 				{
-					const float nx = sx / slen, ny = sy / slen, nz = sz / slen;
-					const float dot = nx * v[k].nx + ny * v[k].ny + nz * v[k].nz;
-					if (dot > 0.35f)
-					{
-						v[k].nx = nx;
-						v[k].ny = ny;
-						v[k].nz = nz;
-					}
+					v.nx = nx;
+					v.ny = ny;
+					v.nz = nz;
 				}
 			}
 		}
-
-		const World3DVertex m01 = makeMid(v[0], v[1]);
-		const World3DVertex m12 = makeMid(v[1], v[2]);
-		const World3DVertex m20 = makeMid(v[2], v[0]);
-
-		out.push_back(v[0]); out.push_back(m01); out.push_back(m20);
-		out.push_back(m01); out.push_back(v[1]); out.push_back(m12);
-		out.push_back(m20); out.push_back(m12); out.push_back(v[2]);
-		out.push_back(m01); out.push_back(m12); out.push_back(m20);
 	}
-	verts.swap(out);
 }
 
 extern "C" int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext *ctx, const struct TextureLayout *tex)
 {
-	if (!nxg.modern3dQueued || !NxModern3D_IsActive() || !ctx || !ctx->idpp || !ctx->pb || !ctx->inst || !ctx->mh)
+	if (!s_modern3dInLevel || !NxModern3D_IsActive() || !ctx || !ctx->idpp || !ctx->pb || !ctx->inst || !ctx->mh)
 		return 0;
 	if (ctx->pb != s_modern3dPb || (ctx->idpp->instFlags & 0x80) != 0)
 		return 0;
+
+	if (const ModernObjModel *ext = NxModern3D_GetOrLoadModel(ctx->inst, ctx->mh))
+	{
+		if (s_emittedModelInsts.count(ctx->inst))
+			return 1;
+		s_emittedModelInsts.insert(ctx->inst);
+
+		if (!s_kartChecked)
+		{
+			s_kartChecked = true;
+			if (nxm::loadObjMesh(CTR_NX_ROOT "/modern/models/kart.obj", s_kartModel.verts) && !s_kartModel.verts.empty())
+			{
+				s_kartModel.tex = NxModern3D_LoadPngIntoAtlas(CTR_NX_ROOT "/modern/models/kart.png");
+				s_kartModel.valid = true;
+				NATIVE_RENDERER_LOG("Modern 3D: loaded shared kart.obj (%zu verts, tex=%d)\n", s_kartModel.verts.size(), s_kartModel.tex.valid ? 1 : 0);
+			}
+		}
+
+		const MATRIX &M = ctx->inst->matrix;
+		const float isx = float(ctx->inst->scale.x) / 4096.f;
+		const float isy = float(ctx->inst->scale.y) / 4096.f;
+		const float isz = float(ctx->inst->scale.z) / 4096.f;
+		const float m00 = float(M.m[0][0]) / 4096.f, m01 = float(M.m[0][1]) / 4096.f, m02 = float(M.m[0][2]) / 4096.f;
+		const float m10 = float(M.m[1][0]) / 4096.f, m11 = float(M.m[1][1]) / 4096.f, m12 = float(M.m[1][2]) / 4096.f;
+		const float m20 = float(M.m[2][0]) / 4096.f, m21 = float(M.m[2][1]) / 4096.f, m22 = float(M.m[2][2]) / 4096.f;
+		const float tx = float(M.t[0]), ty = float(M.t[1]), tz = float(M.t[2]);
+
+		auto emitObj = [&](const ModernObjModel &mod) {
+			for (const auto &ov : mod.verts)
+			{
+				const float lx = ov.x * isx, ly = ov.y * isy, lz = ov.z * isz;
+				World3DVertex wv{};
+				wv.x = m00 * lx + m01 * ly + m02 * lz + tx;
+				wv.y = m10 * lx + m11 * ly + m12 * lz + ty;
+				wv.z = m20 * lx + m21 * ly + m22 * lz + tz;
+				float nx = m00 * ov.nx + m01 * ov.ny + m02 * ov.nz;
+				float ny = m10 * ov.nx + m11 * ov.ny + m12 * ov.nz;
+				float nz = m20 * ov.nx + m21 * ov.ny + m22 * ov.nz;
+				const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+				if (nl > 1e-4f) { nx /= nl; ny /= nl; nz /= nl; }
+				wv.nx = nx; wv.ny = ny; wv.nz = nz;
+				wv.r = 128; wv.g = 128; wv.b = 128; wv.a = 255;
+				if (mod.tex.valid)
+				{
+					const float fu = ov.u - std::floor(ov.u);
+					const float fv = ov.v - std::floor(ov.v);
+					wv.u = mod.tex.u0 + fu * (mod.tex.u1 - mod.tex.u0);
+					wv.v = mod.tex.v0 + fv * (mod.tex.v1 - mod.tex.v0);
+					wv.pad = 1;
+					wv.flags = 1u | 4u;
+				}
+				else
+				{
+					wv.u = 0.f; wv.v = 0.f; wv.pad = 0;
+					wv.flags = 4u;
+				}
+				s_objVerts.push_back(wv);
+			}
+		};
+
+		emitObj(*ext);
+		const char *mname = (ctx->inst->model && ctx->inst->model->name[0]) ? ctx->inst->model->name : ctx->mh->name;
+		if (s_kartModel.valid && mname &&
+		    (std::strncmp(mname, "crash", 5) == 0 || std::strncmp(mname, "coco", 4) == 0 ||
+		     std::strncmp(mname, "cortex", 6) == 0 || std::strncmp(mname, "tiny", 4) == 0 ||
+		     std::strncmp(mname, "dingo", 5) == 0 || std::strncmp(mname, "polar", 5) == 0 ||
+		     std::strncmp(mname, "pura", 4) == 0 || std::strncmp(mname, "ngin", 4) == 0))
+		{
+			emitObj(s_kartModel);
+		}
+		return 1;
+	}
+
 	if (s_instVerts.size() >= 65532)
 		return 1;
 
-	// Read 3 model-space vertices from GTE V0..V2 (already decoded, frame-interpolated, and shifted << 2)
-	const u32 v0xy = MFC2(0), v0z = MFC2(1);
-	const u32 v1xy = MFC2(2), v1z = MFC2(3);
-	const u32 v2xy = MFC2(4), v2z = MFC2(5);
+	// Read 3 model-space vertices from ctx->tempPacked[1..3] (tracks RTPS strips accurately, unlike MFC2 V0..V2)
+	const u32 v0xy = ctx->tempPacked[1].xy, v0z = ctx->tempPacked[1].z;
+	const u32 v1xy = ctx->tempPacked[2].xy, v1z = ctx->tempPacked[2].z;
+	const u32 v2xy = ctx->tempPacked[3].xy, v2z = ctx->tempPacked[3].z;
 	const s16 mv[3][3] = {
 		{(s16)(v0xy & 0xffffu), (s16)(v0xy >> 16), (s16)(v0z & 0xffffu)},
 		{(s16)(v1xy & 0xffffu), (s16)(v1xy >> 16), (s16)(v1z & 0xffffu)},
@@ -1406,8 +1514,12 @@ extern "C" void NxModern3D_DrawLevel(void)
 	nxg.cmd.draw(DkPrimitive_Triangles, nxg.world3dVertCount, 1, 0, 0);
 
 	if (!s_instVerts.empty())
-	{
 		NxModern3D_RefineInstances(s_instVerts);
+	if (!s_objVerts.empty())
+		s_instVerts.insert(s_instVerts.end(), s_objVerts.begin(), s_objVerts.end());
+
+	if (!s_instVerts.empty())
+	{
 		const u32 instBytes = (u32)(s_instVerts.size() * sizeof(World3DVertex));
 		const u32 instAligned = alignUp(instBytes, DK_MEMBLOCK_ALIGNMENT);
 		if (!nxg.instVtxMem || nxg.instVtxMem.getSize() < instAligned)
@@ -1422,13 +1534,18 @@ extern "C" void NxModern3D_DrawLevel(void)
 	}
 
 	static bool s_loggedOnce = false;
-	if (!s_loggedOnce)
+	if (!s_loggedOnce || (!s_instVerts.empty() && s_loggedOnce))
 	{
-		s_loggedOnce = true;
-		NATIVE_RENDERER_LOG("Modern 3D draw: verts=%u target=%dx%d scale=%d M[0]=%.3f M[5]=%.3f M[15]=%.1f\n",
-		                    nxg.world3dVertCount, w, h, nxg.scale,
-		                    nxg.modern3dUbo.viewProj[0], nxg.modern3dUbo.viewProj[5], nxg.modern3dUbo.viewProj[15]);
+		if (!s_loggedOnce)
+		{
+			s_loggedOnce = true;
+			NATIVE_RENDERER_LOG("Modern 3D draw: verts=%u instVerts=%zu objVerts=%zu target=%dx%d scale=%d\n",
+			                    nxg.world3dVertCount, s_instVerts.size(), s_objVerts.size(), w, h, nxg.scale);
+		}
 	}
+	s_instVerts.clear();
+	s_objVerts.clear();
+	s_emittedModelInsts.clear();
 
 	// Restore PSX state so subsequent 2D/UI/instance draws re-bind cleanly
 	nxg.boundProg = Prog::None;

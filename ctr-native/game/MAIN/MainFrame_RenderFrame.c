@@ -8,6 +8,8 @@ int NxModern3D_IsActive(void);
 int NxModern3D_HasQueued(void);
 void NxModern3D_QueueLevel(struct PushBuffer *pb, struct Level *level);
 void NxModern3D_DrawLevel(void);
+void NxModern3D_EndNonLevelFrame(void);
+int NxModern3D_HasKartObj(void);
 #ifdef __cplusplus
 }
 #endif
@@ -541,6 +543,12 @@ static __inline__ void RenderBucket_ExecuteAllInstances(struct GameTracker *gGT)
 
 static __inline__ void RenderAllTires(struct GameTracker *gGT)
 {
+#ifdef __SWITCH__
+	if (NxModern3D_HasKartObj())
+	{
+		return;
+	}
+#endif
 	if ((gGT->renderFlags & RENDER_FLAG_TIRES) == 0)
 	{
 		return;
@@ -1065,8 +1073,13 @@ static __inline__ void RenderSubmit(struct GameTracker *gGT)
 		DrawOTag(&gGT->pushBuffer[0].ptrOT[0x3fe]);
 	}
 	else
-#endif
+	{
+		NxModern3D_EndNonLevelFrame();
+		DrawOTag(ot);
+	}
+#else
 	DrawOTag(ot);
+#endif
 
 	gGT->frameTimer_notPaused = gGT->frameTimer_VsyncCallback;
 
