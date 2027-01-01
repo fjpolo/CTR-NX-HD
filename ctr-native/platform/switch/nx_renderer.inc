@@ -900,6 +900,12 @@ internal void NxModern3D_BuildLevelCache(struct Level *level)
 	nxg.world3dCachedMesh = (const void *)mesh->ptrQuadBlockArray;
 	nxg.world3dVertCount = 0;
 	s_hdAtlasMap.clear();
+	s_modelCache.clear();
+	s_kartChecked = false;
+	s_kartModel.valid = false;
+	s_wheelModel.valid = false;
+	s_wheelSpin.clear();
+	s_kartTilt.clear();
 	s_hdAtlasX = 0;
 	s_hdAtlasY = 0;
 	s_hdAtlasRowH = 0;
@@ -1355,12 +1361,16 @@ extern "C" int NxModern3D_SubmitInstanceTri(const struct RenderBucketDrawContext
 		const float cr = std::cos(roll), sr = std::sin(roll);
 		const float cp = std::cos(pitch), sp = std::sin(pitch);
 
+		const bool isAkuTalking = mname && std::strstr(mname, "aku") && ctx->inst->animFrame > 0;
+		const float akuJawDrop = isAkuTalking ? (0.5f + 0.5f * std::sin(float(ctx->inst->animFrame) * 0.55f)) * 2.2f : 0.f;
+
 		auto emitObj = [&](const ModernObjModel &mod, float rAmt, float pAmt) {
 			const float crr = (rAmt != 0.f) ? cr : 1.f, srr = (rAmt != 0.f) ? sr : 0.f;
 			const float cpp = (pAmt != 0.f) ? cp : 1.f, spp = (pAmt != 0.f) ? sp : 0.f;
 			for (const auto &ov : mod.verts)
 			{
-				const float py = ov.y - 18.f;
+				const float jawW = (&mod == ext && akuJawDrop > 0.f) ? std::clamp((9.8f - ov.y) / 2.2f, 0.f, 1.f) : 0.f;
+				const float py = (ov.y - jawW * akuJawDrop) - 18.f;
 				const float rx = ov.x * crr - py * srr;
 				const float ry0 = ov.x * srr + py * crr;
 				const float ry = ry0 * cpp - ov.z * spp + 18.f;
